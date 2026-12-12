@@ -13,7 +13,7 @@ crate-type = ["cdylib", "lib"]
 no-entrypoint = []
 
 [dependencies]
-pinocchio = { version = "0.12", default-features = false, features = ["cpi"] }
+pinocchio = { version = "0.12", default-features = false, features = ["cpi", "account-resize"] }
 pinocchio-system = { version = "0.7.1", default-features = false }
 pqtlsn-wire = { path = "../../crates/pqtlsn-wire" }
 pqtlsn-sol-wire = { path = "../wire" }
@@ -24,6 +24,8 @@ pqtlsn-sol-program = { path = "../program", features = ["no-entrypoint"] }
 
 [dev-dependencies]
 pqtlsn-crypto = { path = "../../crates/pqtlsn-crypto" }
+# The CLI's own request builder and template encoding, which an OSV batch's must equal.
+pqtlsn-tls = { path = "../../crates/pqtlsn-tls" }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }

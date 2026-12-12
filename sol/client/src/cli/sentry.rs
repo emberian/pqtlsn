@@ -12,9 +12,9 @@
 //! accept it (no prover listed, or yours is); otherwise it is a pool request naming one listed
 //! prover at random, whose daemon answers it for the prover fee while this process follows it (a
 //! prover that does not commit within about two minutes is passed over for an hour, the request
-//! left to expire). It is recorded with the seat's reading through its prover (what a lockfile
-//! attestation counts); the request is then settled and closed. `reclaim` takes back the rent of
-//! seat readings you paid for.
+//! left to expire). It is recorded in the version's artifact; whatever else reads it (a lockfile
+//! attestation's `Fill`) does so while it is open; the request is then settled and closed. An OSV
+//! sentry's readings are batches of a lockfile attestation's entries (`lockfile watch`).
 
 use crate::answer::{self, Answer, Question};
 use crate::ctx::{App, Ctx, Global};
@@ -28,7 +28,7 @@ use pqtlsn_registry_sentry as reg;
 use pqtlsn_sol_seat::soltx::{Address, Instruction};
 use pqtlsn_sol_wire::accept::Floors;
 use pqtlsn_sol_wire::account::request as rq;
-use reg::layout::{artifact as A, seat_reading as SR, sentry as S};
+use reg::layout::{artifact as A, sentry as S};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -48,8 +48,6 @@ pub enum Cmd {
     Record(RecordArgs),
     /// Raise an alarm with two readings of a version that cannot both be true.
     Contradict(ContradictArgs),
-    /// Close the seat readings your keypair paid for that are older than a day (their rent back).
-    Reclaim(Which),
     /// The sentry, or what it recorded of one version.
     Show(ShowArgs),
     /// Read every version of a list (`crate version` lines) each round.
@@ -72,8 +70,8 @@ pub enum Source {
     /// crates.io's per-version document (`GET /api/v1/crates/<crate>/<version>`).
     #[default]
     CratesIo,
-    /// OSV's advisories for a crates.io version (`POST /v1/query`), for a lockfile attestation's
-    /// advisory flags.
+    /// OSV's advisories for a lockfile attestation's entries, many versions a session (`POST
+    /// /v1/querybatch`): its advisory flags and the dated negatives.
     Osv,
 }
 
@@ -285,11 +283,9 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
             let req = crate::net::addr("request", &a.request)?;
             let d = crate::finish::request(&ctx, &req)?;
             let seat: Address = d[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
-            let prover: Address = d[rq::SUBMITTER..rq::SUBMITTER + 32].try_into().expect("32");
             let art = s.track(&ctx, &a.krate, &a.ver, out)?;
             let me = ctx.keypair()?.address();
-            let keep = (s.source() == reg::SOURCE_CRATES_IO).then_some(prover);
-            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat, keep)], out)?;
+            send(&ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, seat)], out)?;
             print_artifact(&art, &s.artifact_data(&ctx, &art)?, out);
             Ok(())
         }
@@ -312,13 +308,6 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
                 }
                 _ => s.print(out),
             }
-            Ok(())
-        }
-        Cmd::Reclaim(w) => {
-            let s = Sentry::load(&ctx, &w)?;
-            let n = s.reclaim(&ctx, out)?;
-            out.line(format!("{n} seat reading(s) closed"));
-            out.set("closed", n);
             Ok(())
         }
         Cmd::Keep(a) => {
@@ -469,31 +458,6 @@ impl Sentry {
         Ok(seats)
     }
 
-    /// Close the seat readings of this sentry the profile's keypair paid for, recorded more than a
-    /// day ago (a lockfile attestation in progress may still count a younger one); how many.
-    pub fn reclaim(&self, ctx: &Ctx, out: &Out) -> Res<usize> {
-        /// About a day of slots.
-        const AGE: u64 = 216_000;
-        let me = ctx.keypair()?.address();
-        let filters = json!([
-            {"memcmp": {"offset": 0, "bytes": pqtlsn_sol_seat::chain::base58(&SR::MAGIC)}},
-            {"memcmp": {"offset": SR::SENTRY, "bytes": b58(&self.at)}},
-            {"memcmp": {"offset": SR::PAYER, "bytes": b58(&me)}},
-        ]);
-        let slot = ctx.chain.slot()?;
-        let old: Vec<Address> = ctx
-            .chain
-            .program_accounts(&self.ix.program, filters)?
-            .into_iter()
-            .filter(|(_, d)| reg::SeatReading::from_bytes(d).is_some_and(|r| r.slot.saturating_add(AGE) < slot))
-            .map(|(a, _)| a)
-            .collect();
-        for group in old.chunks(8) {
-            send(ctx, "sentry_close_reading", &group.iter().map(|a| self.ix.close_reading(me, *a)).collect::<Vec<_>>(), out)?;
-        }
-        Ok(old.len())
-    }
-
     #[must_use]
     pub fn keys(&self) -> Vec<[u8; 32]> {
         (0..usize::from(self.data[S::N_KEYS])).map(|i| self.data[S::SPKIS + 32 * i..S::SPKIS + 32 * i + 32].try_into().expect("32")).collect()
@@ -510,25 +474,68 @@ impl Sentry {
     /// the check the registry's answers take ([`answer::keeper_check`]): self-proving, or a pool
     /// request naming the prover `who` names.
     pub fn question(&self, ctx: &Ctx, krate: &str, version: &str, seats: &[Address], who: Proving, out: &Out) -> Res<Question> {
+        if self.source() != reg::SOURCE_CRATES_IO {
+            return Err(format!(
+                "sentry {} reads OSV: its readings are batches of a lockfile attestation's entries (`lockfile watch`)",
+                b58(&self.at)
+            ));
+        }
         let name = String::from_utf8_lossy(self.name()).into_owned();
-        let source = self.source();
-        let mut request = if source == reg::SOURCE_OSV {
-            let mut b = [0u8; reg::MAX_OSV_BODY];
-            let n = reg::osv_body(krate.as_bytes(), version.as_bytes(), &mut b)
-                .ok_or_else(|| format!("{krate} {version}: not a version OSV is asked about"))?;
-            let mut r = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/v1/query"))?;
-            r.data = Some(b[..n].to_vec());
-            r
-        } else {
-            pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}"))?
-        };
+        let mut request = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/api/v1/crates/{krate}/{version}"))?;
         request.headers = Vec::new();
-        let queries = reg::queries(source).ok_or("a sentry of an unknown source")?;
+        let queries = reg::queries(reg::SOURCE_CRATES_IO).ok_or("a sentry of an unknown source")?;
+        self.asked(ctx, request, queries.concat(), seats, who, self.template(krate, version)?, out)
+    }
+
+    /// The question of an OSV batch reading of `names` (an attestation's entries, in order), read
+    /// in `ranges` ([`reg::osv_batch_ranges`]), from any of `seats`: the template the lockfile
+    /// program rebuilds from the entries ([`batch_template`]).
+    pub fn batch_question(
+        &self,
+        ctx: &Ctx,
+        names: &[(String, String)],
+        ranges: &reg::Ranges,
+        seats: &[Address],
+        who: Proving,
+        out: &Out,
+    ) -> Res<Question> {
+        if self.source() != reg::SOURCE_OSV {
+            return Err(format!("sentry {} does not read OSV", b58(&self.at)));
+        }
+        let pairs = || names.iter().map(|(c, v)| (c.as_bytes(), v.as_bytes()));
+        let mut body = Vec::new();
+        reg::osv_batch_body(pairs(), |p| body.extend_from_slice(p)).ok_or("a version OSV is not asked about")?;
+        let name = String::from_utf8_lossy(self.name()).into_owned();
+        let mut request = pqtlsn_cli::notarize::Request::get(&format!("https://{name}/v1/querybatch"))?;
+        request.headers = Vec::new();
+        request.data = Some(body);
+        let mut query = Vec::new();
+        for &(first, count) in ranges.as_slice() {
+            query.extend(reg::osv_batch_query(first, count).ok_or("a batch range the extractor refuses")?);
+        }
+        let template = batch_template(self.name(), names).ok_or("the batch is longer than one request record")?;
+        self.asked(ctx, request, query, seats, who, template, out)
+    }
+
+    /// The question asking `request` with `query`, of `seats`, proved by `who`, pinning the one of
+    /// the sentry's keys the server presents ([`answer::presented_key`]), under the check the
+    /// server's answers take ([`answer::keeper_check`]); `template` the digest the program expects.
+    #[allow(clippy::too_many_arguments)]
+    fn asked(
+        &self,
+        ctx: &Ctx,
+        request: pqtlsn_cli::notarize::Request,
+        query: Vec<u8>,
+        seats: &[Address],
+        who: Proving,
+        template: [u8; 32],
+        out: &Out,
+    ) -> Res<Question> {
         let spki = answer::presented_key(ctx, &request.url, &self.keys())?;
         let check = answer::keeper_check(ctx, &request, out)?;
         Ok(Question {
             request,
-            query: queries[..reg::n_queries(source)].concat(),
+            query,
             seats: seats.to_vec(),
             pool: match who {
                 Proving::Myself => None,
@@ -538,7 +545,7 @@ impl Sentry {
             deadline_slots: None,
             check: Some(check),
             spki_sha256: Some(spki),
-            template: Some(self.template(krate, version)?),
+            template: Some(template),
         })
     }
 
@@ -558,7 +565,7 @@ impl Sentry {
 
     pub fn artifact_data(&self, ctx: &Ctx, art: &Address) -> Res<Vec<u8>> {
         let d = ctx.chain.owned("artifact", art, &self.ix.program)?;
-        if d.len() != A::LEN || d[..8] != A::MAGIC {
+        if !is_artifact(&d) {
             return Err(format!("{} is not an artifact", b58(art)));
         }
         Ok(d)
@@ -569,29 +576,70 @@ impl Sentry {
     }
 }
 
+/// The template digest of an OSV batch reading of `names` at `host`, as the lockfile program
+/// rebuilds it ([`reg::osv_batch_template`]).
+#[must_use]
+pub fn batch_template(host: &[u8], names: &[(String, String)]) -> Option<[u8; 32]> {
+    let (mut head, mut len) = ([0u8; reg::MAX_BATCH_HEAD], [0u8; 4]);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    reg::osv_batch_template(host, names.iter().map(|(c, v)| (c.as_bytes(), v.as_bytes())), &mut head, &mut len, |p| parts.push(p.to_vec()))?;
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    Some(pqtlsn_wire::Keccak::hashv(&pqtlsn_crypto::keccak::Keccak256, &refs))
+}
+
+/// Whether `d` is an artifact's bytes (its magic, a length its names allow).
+#[must_use]
+pub fn is_artifact(d: &[u8]) -> bool {
+    d.len() >= A::NAMES && d[..8] == A::MAGIC && reg::names_len(d).is_some_and(|n| A::valid_len(d.len(), n))
+}
+
 /// What [`read_one`] does with a concluded request (FULFILLED or UNANSWERED) before it is settled
-/// and closed: a value for the row (a lockfile flag sent with it).
+/// and closed: a value for the row (a lockfile `Fill` or flag sent with it, while it is open).
 pub type Then<'a> = dyn FnMut(&Address, &Answer, &Out) -> Res<Value> + 'a;
 
-/// One reading of (crate, version) from any of `seats` under sentry `s` (the request lists them
-/// all; the first that serves a session is the reading's seat), proved by `who`: the artifact
-/// tracked if new, the request created and answered in this process (self-proving) or by the
-/// prover it names (a pool request this key follows to its conclusion, [`answer::awaited`]), a
-/// crates.io reading recorded with its seat's reading through its prover (an OSV one is not: the
-/// sentry keeps no OSV history), `then` run, the request settled and closed. A named prover that
-/// does not commit in time is passed over by this process for an hour, and its request left to
-/// expire ([`crate::finish::sweep_expired`]). The row: `line` (prose), request, its seat and
-/// prover, state, values, the record's outcome.
+/// One crates.io reading of (crate, version) from any of `seats` under sentry `s` (the request
+/// lists them all; the first that serves a session is the reading's seat), proved by `who`: the
+/// artifact tracked if new, the request created and answered in this process (self-proving) or by
+/// the prover it names (a pool request this key follows to its conclusion, [`answer::awaited`]),
+/// recorded in the artifact, `then` run while the request is open, the request settled and
+/// closed. A named prover that does not commit in time is passed over by this process for an hour,
+/// and its request left to expire ([`crate::finish::sweep_expired`]). The row: `line` (prose),
+/// request, its seat and prover, state, values, the record's outcome.
 #[allow(clippy::too_many_arguments)]
 pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Address], who: Proving, then: &mut Then<'_>, out: &Out) -> Res<Value> {
-    // An OSV sentry tracks nothing (the program refuses `Track` there): its readings flag advisories
-    // and are not recorded.
-    let osv = s.source() == reg::SOURCE_OSV;
+    let art = Some(s.track(ctx, krate, version, out)?);
+    let q = s.question(ctx, krate, version, seats, who, out)?;
+    let mut row = asked(ctx, s, q, who, art, then, out)?;
+    row["crate"] = krate.into();
+    row["version"] = version.into();
+    Ok(row)
+}
+
+/// One OSV batch reading of `names` in `ranges` from any of `seats` under the OSV sentry `s`,
+/// proved by `who`, `then` run while the request is open (a lockfile `Sweep` and flags), the request
+/// settled and closed; as [`read_one`].
+#[allow(clippy::too_many_arguments)]
+pub fn read_batch(
+    ctx: &Ctx,
+    s: &Sentry,
+    names: &[(String, String)],
+    ranges: &reg::Ranges,
+    seats: &[Address],
+    who: Proving,
+    then: &mut Then<'_>,
+    out: &Out,
+) -> Res<Value> {
+    let q = s.batch_question(ctx, names, ranges, seats, who, out)?;
+    asked(ctx, s, q, who, None, then, out)
+}
+
+/// Ask `q` and conclude it: [`read_one`] and [`read_batch`]; with `art`, a FULFILLED answer is
+/// recorded there.
+fn asked(ctx: &Ctx, s: &Sentry, q: Question, who: Proving, art: Option<Address>, then: &mut Then<'_>, out: &Out) -> Res<Value> {
+    let osv = art.is_none();
     if let Proving::Named(_) = who {
         crate::finish::sweep_expired(ctx, out)?;
     }
-    let art = if osv { None } else { Some(s.track(ctx, krate, version, out)?) };
-    let q = s.question(ctx, krate, version, seats, who, out)?;
     let made_at = ctx.chain.slot()?;
     let made = answer::create(ctx, &q, out)?;
     let req = made.request;
@@ -614,7 +662,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Addr
     let worked = ans.and_then(|ans| {
         let recorded = if let (rq::FULFILLED, Some(art)) = (ans.state, art) {
             let me = ctx.keypair()?.address();
-            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat, Some(ans.submitter))], out).map(|_| ())
+            send(ctx, "sentry_record", &[s.ix.record(me, s.at, art, req, ans.seat)], out).map(|_| ())
         } else {
             Ok(())
         };
@@ -633,7 +681,7 @@ pub fn read_one(ctx: &Ctx, s: &Sentry, krate: &str, version: &str, seats: &[Addr
             line.push_str(&format!("  ALARM {}", alarm_name(alarm)));
         }
         Ok(json!({
-            "line": line, "crate": krate, "version": version, "source": if osv { "osv" } else { "crates.io" },
+            "line": line, "source": if osv { "osv" } else { "crates.io" },
             "request": b58(&req), "seat": b58(&ans.seat), "prover": b58(&ans.submitter), "state": ans.state_name, "values": values,
             "date_unix": ans.date_unix, "recorded": ans.state == rq::FULFILLED && !osv, "alarm": alarm, "then": then_v, "session_s": ans.session_s,
         }))
@@ -739,8 +787,8 @@ fn print_sentry(at: &Address, d: &[u8], out: &mut Out) {
 }
 
 fn print_artifact(at: &Address, d: &[u8], out: &mut Out) {
-    let text = |o: usize, len: usize| String::from_utf8_lossy(&d[o..o + len]).into_owned();
-    let (krate, version) = (text(A::CRATE, usize::from(d[A::CRATE_LEN])), text(A::VERSION, usize::from(d[A::VERSION_LEN])));
+    let (krate, version) = reg::artifact_names(d)
+        .map_or((String::new(), String::new()), |(c, v)| (String::from_utf8_lossy(c).into_owned(), String::from_utf8_lossy(v).into_owned()));
     let h = reg::History::read(d);
     let count = h.as_ref().map_or(0, |h| h.count);
     out.line(format!("artifact {} {krate} {version}: {count} reading(s), alarm {}", b58(at), alarm_name(d[A::ALARM])));
@@ -766,12 +814,11 @@ fn print_artifact(at: &Address, d: &[u8], out: &mut Out) {
             out.set("first_yanked", reading_json(&y));
         }
     }
-    if d[A::ALARM] != 0 {
-        let r = |o| reg::Reading::from_bytes(&d[o..]).map(|r| reading_json(&r));
-        out.set("alarm_a", r(A::ALARM_A));
-        out.set("alarm_b", r(A::ALARM_B));
-        out.set("alarm_slot", u64::from_le_bytes(d[A::ALARM_SLOT..A::ALARM_SLOT + 8].try_into().expect("8")));
-        out.set("alarm_by", b58(&d[A::ALARM_BY..A::ALARM_BY + 32].try_into().expect("32")));
+    if let Some((_, a, b, slot, by)) = reg::alarm(d) {
+        out.set("alarm_a", reading_json(&a));
+        out.set("alarm_b", reading_json(&b));
+        out.set("alarm_slot", slot);
+        out.set("alarm_by", b58(&by));
     }
 }
 
@@ -786,22 +833,8 @@ pub fn describe(_ctx: &Ctx, address: &Address, data: &[u8], out: &mut Out) -> Re
     let magic = data.get(..8).unwrap_or_default();
     if magic == S::MAGIC && data.len() == S::LEN {
         print_sentry(address, data, out);
-    } else if magic == A::MAGIC && data.len() == A::LEN {
+    } else if is_artifact(data) {
         print_artifact(address, data, out);
-    } else if magic == SR::MAGIC {
-        let Some(sr) = reg::SeatReading::from_bytes(data) else { return Ok(false) };
-        out.line(format!(
-            "seat reading {} of artifact {} {}",
-            b58(address),
-            b58(&data[SR::ARTIFACT..SR::ARTIFACT + 32].try_into().expect("32")),
-            served(&sr.reading)
-        ));
-        out.line(format!("  checksum {} dated {}, asked by {}", hex(&sr.reading.checksum), iso_date(sr.reading.date), b58(&sr.requester)));
-        out.set("kind", "seat_reading");
-        out.set("seat_reading", b58(address));
-        out.set("reading", reading_json(&sr.reading));
-        out.set("requester", b58(&sr.requester));
-        out.set("payer", b58(&sr.payer));
     } else {
         return Ok(false);
     }

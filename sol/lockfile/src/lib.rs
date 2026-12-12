@@ -1,26 +1,32 @@
 //! A dependency attestation keyed to a deployed Solana program (`docs/LOCKFILE_ATTESTATION.md`).
 //!
-//! A payer lists the crates.io entries of a `Cargo.lock` (crate, version, checksum) against a
-//! program id, names the registry sentry (`sol/sentry`) whose readings count, the seats and provers
-//! it accepts (`pqtlsn_sol_wire::accept`: seats by address, or any attested seat whose record names
-//! a listed measurement meeting the floors; provers by key, or anyone), all fixed at creation, and
-//! how many seats must agree per entry (`quorum`), and deposits a bounty in DREGG for every reading
-//! still missing. An entry is **present** when `quorum` distinct accepted seats each gave a reading
-//! ([`pqtlsn_registry_sentry::SeatReading`]) naming its checksum; each attested seat counts as one
-//! seat of its own, and the entry keeps the seats it counted. The attestation is **COMPLETE** when
-//! every entry is. One accepted seat naming another checksum makes it **FAILED**, with the entry
-//! and that reading kept. While it is OPEN, each reading counted pays the bounty to the
-//! **requester** of the sol-pqtlsn request the reading came from, never to the sender of `Fill`.
+//! A payer lists the crates.io entries of a program's dependency closure (crate, version, checksum:
+//! every crates.io package its root package reaches in the `Cargo.lock` by normal and build edges,
+//! its workspace members' dev-dependencies left out) against a program id, with the root package's
+//! name, names the registry sentry (`sol/sentry`) whose readings count, the seats and provers it
+//! accepts (`pqtlsn_sol_wire::accept`: seats by address, or any attested seat whose record names a
+//! listed measurement meeting the floors; provers by key, or anyone), all fixed at creation, and how
+//! many seats must agree per entry (`quorum`), and deposits a bounty in DREGG for every reading still
+//! missing. An entry is **present** when `quorum` distinct accepted seats each gave a reading naming
+//! its checksum; each attested seat counts as one seat of its own, and the entry keeps the seats it
+//! counted. The attestation is **COMPLETE** when every entry is. One accepted seat naming another
+//! checksum makes it **FAILED**, with the entry and that reading kept. While it is OPEN, each reading
+//! counted pays the bounty to the **requester** of the sol-pqtlsn request the reading came from,
+//! never to the sender of `Fill`. A reading is counted from its request, read while it is open
+//! (`Fill`); while POSTING, the sentry's first or latest reading of a version counts too, unpaid
+//! (`Reuse`).
 //!
 //! It attests "these are the registry's files", not that the program was built from them: that is
 //! a verified build's claim, joined to this one by [`layout::DIGEST`], computed from the lockfile.
 //!
 //! **Watch.** Anyone can **flag** a listed version ([`flag`]): [`YANKED`], with a crates.io reading
-//! from an accepted seat saying `yanked: true`, or [`ADVISORY`], with an OSV reading
-//! (`pqtlsn_registry_sentry::SOURCE_OSV`) from an accepted seat listing an advisory, whose first id
-//! is kept. Flags are sound, not complete: each is the source's word, the absence of one proves
-//! nothing, and none changes the attestation's state (an advisory is not a mismatch). A flag is an
-//! account of its own (`["flag", attestation, index, kind]`, [`layout::flag`]); it is CONFIRMED at
+//! from an accepted seat saying `yanked: true`, or [`ADVISORY`], with an OSV batch reading
+//! (`pqtlsn_registry_sentry::SOURCE_OSV`, one session over a run of entries) from an accepted seat
+//! listing an advisory for it, whose first id is kept. The same batch reading **sweeps** the entries
+//! it covers ([`sweep`]): each records the reading's `Date` and whether OSV listed an advisory, so
+//! that "OSV listed none for this version on that date" is on-chain too. Neither changes the
+//! attestation's state (an advisory is not a mismatch). A flag is an account of its own (`["flag",
+//! attestation, index, kind]`, [`layout::flag`], sized by the quorum); it is CONFIRMED at
 //! `quorum` accepted seats, and later readings, a yank undone or an advisory withdrawn included,
 //! are recorded as its latest reading without erasing what was flagged. The first confirmation of
 //! each (entry, kind) pays `flag_bounty` to the requester of each counted reading, from a watch pool
@@ -29,15 +35,19 @@
 //! Instructions (`tag u8` first):
 //! * 0 `Create {subject 32, quorum u8, accept, bounty u64, deadline_slots u64, n_entries u16,
 //!   heap_len u32, others u16, lockfile_sha256 32, flag_bounty u64, watch_pool u64, watch_slots
-//!   u64, osv_sentry 32}` `[payer s w, attestation s w, sentry, subject, program_data, escrow w,
-//!   mint, token, system]` and optionally `[authority s]`: `accept` the seats, measurements, floors
-//!   and provers in `pqtlsn_sol_wire::accept`'s wire form; the attestation is an account of this
+//!   u64, osv_sentry 32, root_len u8, root}` `[payer s w, attestation s w, sentry, subject,
+//!   program_data, escrow w, mint, token, system]` and optionally `[authority s]`: `accept` the
+//!   seats, measurements, floors and provers in `pqtlsn_sol_wire::accept`'s wire form; `root` the
+//!   program's package, whose closure the entries are; the attestation is an account of this
 //!   program of [`len`]`(n_entries, quorum, heap_len)` zero bytes, made by the payer's client in
 //!   the same transaction; the escrow is `["escrow", attestation]`;
 //! * 1 `Post {n u8, n x (crate_len u8, crate, version_len u8, version, checksum 32)}` `[payer s,
 //!   attestation w]`: entries in strictly increasing (crate, version) order, while POSTING;
-//! * 2 `Fill {index u16}` `[attestation w, seat_reading, escrow w, requester_token w, mint, token]`,
-//!   anyone: count one seat's reading for entry `index` (while OPEN, not past the deadline);
+//! * 2 `Fill {index u16}` `[attestation w, sentry, request, seat_record, escrow w, requester_token
+//!   w, mint, token]`, anyone: count the reading `request` (a FULFILLED crates.io reading of the
+//!   entry under the attestation's sentry's keys and age limit, from a seat and prover the
+//!   attestation accepts; `seat_record` its seat's attestation account) for entry `index`, while
+//!   POSTING or OPEN (not past the deadline); while OPEN its requester is paid;
 //! * 3 `Seal {}` `[payer s, attestation w, payer_token w, escrow w, mint, token]`: every entry
 //!   posted; the payer deposits `bounty` for each reading still missing, and the watch pool;
 //! * 4 `Reclaim {}` `[attestation w, escrow w, payer_token w, mint, token]`, anyone: when FAILED,
@@ -46,23 +56,29 @@
 //! * 5 `Close {}` `[payer s w, attestation w, escrow w, payer_token w, mint, token]`: not OPEN, and
 //!   no watch pool left unpaid before the watch ends; the escrow drained to the payer and both
 //!   accounts closed, their rent to the payer. Flag accounts stay;
-//! * 6 `Flag {index u16, kind u8}` `[payer s w, attestation w, flag w, source_sentry, request,
-//!   seat_record, escrow w, mint, token, system]` and, on the flag's confirmation while the pool
-//!   pays, one `requester_token w` per counted seat in the order they were counted, anyone:
-//!   [`flag`]. `source_sentry` is the attestation's sentry for [`YANKED`], its OSV sentry for
-//!   [`ADVISORY`]; `request` a concluded sol-pqtlsn request of the base program whose template the
-//!   program recomputes for the entry's crate and version; `seat_record` the base program's
-//!   attestation account of the request's seat (`["attest", seat]`, which need not exist).
+//! * 6 `Flag {index u16, kind u8}` (and for [`ADVISORY`] `first u16, n u16`) `[payer s w,
+//!   attestation w, flag w, source_sentry, request, seat_record, escrow w, mint, token, system]`
+//!   and, on the flag's confirmation while the pool pays, one `requester_token w` per counted seat
+//!   in the order they were counted, anyone: [`flag`]. `source_sentry` is the attestation's sentry
+//!   for [`YANKED`], its OSV sentry for [`ADVISORY`]; `request` a concluded sol-pqtlsn request of
+//!   the base program whose template the program recomputes: for [`YANKED`] the entry's crates.io
+//!   reading, for [`ADVISORY`] an OSV batch reading of the entries `first .. first + n` (`index`
+//!   among them); `seat_record` the base program's attestation account of the request's seat
+//!   (`["attest", seat]`, which need not exist);
+//! * 7 `Sweep {first u16, n u16}` `[caller s, attestation w, osv_sentry, request, seat_record]`,
+//!   anyone: an OSV batch reading of the entries `first .. first + n` ([`sweep`]);
+//! * 8 `Reuse {index u16, which u8}` `[attestation w, artifact]`, anyone, while POSTING: count the
+//!   attestation's sentry's artifact of the entry's first (`which` 0) or latest (1) reading, unpaid.
 #![cfg_attr(target_os = "solana", no_std)]
 
-use pqtlsn_registry_sentry::{artifact_key, valid_crate, valid_version, SeatReading, MAX_ADVISORY_ID};
+use pqtlsn_registry_sentry::{valid_crate, valid_version, Reading, MAX_ADVISORY_ID};
 use pqtlsn_sol_wire::accept::{Accept, Floors, Refusal};
 use pqtlsn_wire::Keccak;
 
 /// The attestation's layout: a head, `n_entries` entries of [`entry::len`]`(quorum)` bytes, then
 /// the names.
 pub mod layout {
-    pub const MAGIC: [u8; 8] = *b"PQLKATT3";
+    pub const MAGIC: [u8; 8] = *b"PQLKATT4";
     /// The program attested about.
     pub const SUBJECT: usize = 8; // 32
     /// Who created it and paid; the deposit's remainder and the rent return to it.
@@ -78,8 +94,8 @@ pub mod layout {
     pub const DIGEST: usize = 168; // 32
     /// The SHA-256 of the whole `Cargo.lock`, as the payer stated it (not checked on-chain).
     pub const LOCKFILE_SHA256: usize = 200; // 32
-    /// The seat reading that disagreed (FAILED).
-    pub const FAIL_ADDRESS: usize = 232; // 32
+    /// The requester of the reading that disagreed (FAILED; zero for a reused artifact reading).
+    pub const FAIL_REQUESTER: usize = 232; // 32
     /// The seats accepted by address.
     pub const SEATS: usize = 264; // MAX_LISTED x 32
     /// The measurements an attested seat is accepted by.
@@ -122,11 +138,11 @@ pub mod layout {
     pub const DEPLOY_SLOT: usize = BOUNTY + 48; // u64
     /// The slot it became COMPLETE, FAILED or LAPSED.
     pub const DONE_SLOT: usize = BOUNTY + 56; // u64
-    /// The seat reading that disagreed, copied ([`pqtlsn_registry_sentry::SeatReading`]).
+    /// The reading that disagreed, copied ([`pqtlsn_registry_sentry::Reading`]).
     pub const FAIL_READING: usize = BOUNTY + 64;
-    /// The sentry of source OSV whose keys an [`crate::ADVISORY`] flag's reading must be under
-    /// (zero: advisories are not flagged).
-    pub const OSV_SENTRY: usize = (FAIL_READING + pqtlsn_registry_sentry::layout::seat_reading::LEN).next_multiple_of(8); // 32
+    /// The sentry of source OSV whose keys an [`crate::ADVISORY`] reading must be under (zero:
+    /// advisories are not read).
+    pub const OSV_SENTRY: usize = (FAIL_READING + pqtlsn_registry_sentry::Reading::LEN).next_multiple_of(8); // 32
     /// DREGG base units per counted reading of a flag's first confirmation.
     pub const FLAG_BOUNTY: usize = OSV_SENTRY + 32; // u64
     /// What the payer deposits at `Seal` for flags.
@@ -140,7 +156,12 @@ pub mod layout {
     pub const N_FLAGS: usize = FLAG_PAID + 8; // u32
     /// Flags confirmed.
     pub const N_CONFIRMED: usize = N_FLAGS + 4; // u32
-    pub const HEAD_LEN: usize = N_CONFIRMED + 4;
+    /// The length of [`ROOT`].
+    pub const ROOT_LEN: usize = N_CONFIRMED + 4; // u8
+    /// The program's package whose dependency closure the entries are (a crate name).
+    pub const ROOT: usize = ROOT_LEN + 1; // MAX_ROOT
+    pub const MAX_ROOT: usize = 64;
+    pub const HEAD_LEN: usize = (ROOT + MAX_ROOT).next_multiple_of(8);
     /// `pqtlsn_sol_wire::accept::MAX_LISTED`: the most entries over the seats, measurements and
     /// provers together.
     pub const MAX_LISTED: usize = pqtlsn_sol_wire::accept::MAX_LISTED;
@@ -150,9 +171,10 @@ pub mod layout {
     pub const ESCROW_SEED: &[u8] = b"escrow";
     pub const FLAG_SEED: &[u8] = b"flag";
 
-    /// A flag: `["flag", attestation, index u16 le, kind u8]`, this program's.
+    /// A flag: `["flag", attestation, index u16 le, kind u8]`, this program's, [`len`]`(quorum)`
+    /// bytes.
     pub mod flag {
-        pub const MAGIC: [u8; 8] = *b"PQLKFLG2";
+        pub const MAGIC: [u8; 8] = *b"PQLKFLG3";
         pub const ATTESTATION: usize = 8; // 32
         pub const INDEX: usize = 40; // u16
         /// [`crate::YANKED`] or [`crate::ADVISORY`].
@@ -183,7 +205,11 @@ pub mod layout {
         /// 32, the server `Date` u64, the slot it concluded u64. Never overwritten.
         pub const EVIDENCE: usize = LATEST_SEAT + 32;
         pub const EV_LEN: usize = 112;
-        pub const LEN: usize = EVIDENCE + super::MAX_QUORUM * EV_LEN;
+        /// A flag's bytes under `quorum`: room for that many seats' evidence.
+        #[must_use]
+        pub const fn len(quorum: usize) -> usize {
+            EVIDENCE + quorum * EV_LEN
+        }
     }
 
     /// One entry, at `HEAD_LEN + index * len(quorum)`.
@@ -196,8 +222,13 @@ pub mod layout {
         pub const VERSION_LEN: usize = 35; // u8
         /// Offset of the crate name in the heap; the version follows it.
         pub const NAME: usize = 36; // u32
+        /// The server `Date` of the latest OSV batch reading that covered it (0: none yet).
+        pub const ADVISORY_DATE: usize = 40; // u64
+        /// What that reading said: [`crate::ADV_NONE`] or [`crate::ADV_LISTED`] ([`crate::ADV_UNREAD`]
+        /// before any).
+        pub const ADVISORY: usize = 48; // u8
         /// The seats counted, in the order they were: `quorum` x 32, the first [`COUNT`] set.
-        pub const COUNTED: usize = 40;
+        pub const COUNTED: usize = 49;
         /// An entry's bytes under `quorum`.
         #[must_use]
         pub const fn len(quorum: usize) -> usize {
@@ -227,6 +258,11 @@ pub const ADVISORY: u8 = 2;
 pub const PENDING: u8 = 0;
 pub const CONFIRMED: u8 = 1;
 
+/// What an entry's latest OSV batch reading said ([`layout::entry::ADVISORY`]).
+pub const ADV_UNREAD: u8 = 0;
+pub const ADV_NONE: u8 = 1;
+pub const ADV_LISTED: u8 = 2;
+
 /// Refusals, as `ProgramError::Custom` codes.
 pub mod refuse {
     /// An account is not what the instruction names.
@@ -241,9 +277,9 @@ pub mod refuse {
     /// An entry that is not a crates.io name and version, or not after the one before it.
     pub const ORDER: u32 = 6;
     pub const INDEX: u32 = 7;
-    /// The seat reading is not the attestation's sentry's.
+    /// The sentry, or the artifact, is not the attestation's sentry's.
     pub const SENTRY: u32 = 8;
-    /// The seat reading is of another (crate, version).
+    /// The artifact is of another (crate, version), or holds no such reading.
     pub const SUBJECT: u32 = 9;
     /// The seat is not accepted: neither listed nor attested.
     pub const SEAT: u32 = 10;
@@ -262,12 +298,14 @@ pub mod refuse {
     /// `Fill` of an OPEN attestation past its deadline: bounties stop at the deadline.
     pub const LATE: u32 = 17;
     /// `Flag` with a reading that adds nothing: a negative with no flag to note, or a seat
-    /// already counted with a reading no newer than the latest.
+    /// already counted with a reading no newer than the latest; `Sweep` with a reading no entry it
+    /// covers lacks.
     pub const NOTHING_NEW: u32 = 18;
     /// `Flag` of an unknown kind, or of advisories by an attestation that names no OSV sentry.
     pub const KIND: u32 = 19;
-    /// The evidence request is not a reading of this entry under the source's terms (the
-    /// sentry's refusal code is not kept: see the transaction log).
+    /// The request is not a reading of this entry (or batch) under the source's terms (the
+    /// sentry's refusal code is not kept: see the transaction log); `Fill` refuses a seat or prover
+    /// with the codes below.
     pub const EVIDENCE: u32 = 20;
     /// An attested seat whose measurement the attestation does not list.
     pub const MEASUREMENT: u32 = 21;
@@ -315,6 +353,7 @@ fn put(d: &mut [u8], at: usize, b: &[u8]) {
 }
 
 /// Read access to an attestation's bytes (checked for length and magic by [`View::new`]).
+#[derive(Clone, Copy)]
 pub struct View<'a>(pub &'a [u8]);
 
 /// One entry as stored.
@@ -326,6 +365,10 @@ pub struct Entry<'a> {
     pub state: u8,
     /// The seats counted, 32 bytes each, in the order they were.
     pub counted: &'a [u8],
+    /// The `Date` of the latest OSV batch reading that covered it (0: none), and what it said
+    /// ([`ADV_NONE`], [`ADV_LISTED`]; [`ADV_UNREAD`] before any).
+    pub advisory_date: u64,
+    pub advisory: u8,
 }
 
 impl Entry<'_> {
@@ -378,6 +421,20 @@ impl<'a> View<'a> {
     pub fn quorum(&self) -> u8 {
         self.0[layout::QUORUM]
     }
+    /// The program's package whose closure the entries are.
+    #[must_use]
+    pub fn root(&self) -> &'a [u8] {
+        let n = usize::from(self.0[layout::ROOT_LEN]).min(layout::MAX_ROOT);
+        &self.0[layout::ROOT..layout::ROOT + n]
+    }
+    /// The (crate, version) of entries `first .. first + n` (each one posted), in order: what an OSV
+    /// batch of them names.
+    #[must_use]
+    pub fn names(&self, first: usize, n: usize) -> Option<impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a> {
+        let end = first.checked_add(n).filter(|&e| n > 0 && e <= self.posted())?;
+        let v = View(self.0);
+        Some((first..end).filter_map(move |i| v.entry(i).map(|e| (e.krate, e.version))))
+    }
     fn list(&self, at: usize, n_at: usize) -> &'a [u8] {
         let n = usize::from(self.0[n_at]).min(layout::MAX_LISTED);
         &self.0[at..at + 32 * n]
@@ -418,6 +475,8 @@ impl<'a> View<'a> {
             checksum: e[E::CHECKSUM..E::CHECKSUM + 32].try_into().ok()?,
             state: e[E::STATE],
             counted: &e[E::COUNTED..E::COUNTED + 32 * n],
+            advisory_date: u64_at(e, E::ADVISORY_DATE),
+            advisory: e[E::ADVISORY],
         })
     }
     /// Readings still wanted: `quorum` less the seats counted, over the wanted entries.
@@ -447,6 +506,8 @@ pub struct Terms<'a> {
     pub watch_pool: u64,
     pub watch_slots: u64,
     pub osv_sentry: [u8; 32],
+    /// The program's package whose closure the entries are.
+    pub root: &'a [u8],
 }
 
 impl<'a> Terms<'a> {
@@ -471,6 +532,10 @@ impl<'a> Terms<'a> {
             watch_pool: c.u64()?,
             watch_slots: c.u64()?,
             osv_sentry: c.a32()?,
+            root: {
+                let n = usize::from(c.u8()?);
+                c.take(n)?
+            },
         };
         c.end()?;
         // Seats accepted by measurement are any number: a quorum past the listed addresses waits
@@ -484,6 +549,7 @@ impl<'a> Terms<'a> {
             || t.heap_len as usize > usize::from(t.n_entries) * 2 * 64
             || t.deadline_slots == 0
             || (t.watch_pool > 0 && (t.flag_bounty == 0 || t.watch_slots == 0))
+            || !valid_crate(t.root)
         {
             return Err(refuse::TERMS);
         }
@@ -543,6 +609,8 @@ impl<'a> Terms<'a> {
         put(d, L::FLAG_BOUNTY, &self.flag_bounty.to_le_bytes());
         put(d, L::WATCH_POOL, &self.watch_pool.to_le_bytes());
         put(d, L::WATCH_SLOTS, &self.watch_slots.to_le_bytes());
+        d[L::ROOT_LEN] = self.root.len() as u8;
+        put(d, L::ROOT, self.root);
         Ok(())
     }
 }
@@ -649,33 +717,29 @@ pub struct Filled {
     pub state: u8,
 }
 
-/// `Fill`: count seat reading `sr` (at address `sr_at`, owned by the attestation's sentry program,
-/// which the caller checked) for entry `index` of attestation `d`, at `slot`. Its seat and prover
-/// must be accepted: the seat listed, or attested with a listed measurement over the floors by the
-/// appraisal the sentry kept with the reading (the record named it when the reading was recorded;
-/// a record never names its TD worse later); its submitter listed, if any prover is.
-pub fn fill<H: Keccak>(h: &H, d: &mut [u8], index: usize, sr: &SeatReading, sr_at: &[u8; 32], slot: u64) -> Result<Filled, u32> {
+/// `Fill` (`requester` the reading's request's) or `Reuse` (`requester` `None`): count reading `r`
+/// for entry `index` of attestation `d`, at `slot`. The caller checked that `r` is a reading of the
+/// entry's crate and version under the attestation's sentry (its request's template recomputed for
+/// them, or the sentry's artifact of them). Its seat and prover must be accepted: the seat listed,
+/// or attested with a listed measurement over the floors by the appraisal the reading carries (the
+/// record named it when the reading was taken; a record never names its TD worse later); its
+/// submitter listed, if any prover is. A reused reading counts only while POSTING, and pays nobody.
+pub fn fill(d: &mut [u8], index: usize, r: &Reading, requester: Option<&[u8; 32]>, slot: u64) -> Result<Filled, u32> {
     use layout::entry as E;
     let v = View::new(d).ok_or(refuse::ACCOUNT)?;
     let state = v.state();
-    if state != POSTING && state != OPEN {
+    if state != POSTING && (state != OPEN || requester.is_none()) {
         return Err(refuse::STATE);
     }
     if state == OPEN && slot > v.u64(layout::DEADLINE_SLOT) {
         return Err(refuse::LATE);
     }
     let e = v.entry(index).ok_or(refuse::INDEX)?;
-    if sr.sentry != v.a32(layout::SENTRY) {
-        return Err(refuse::SENTRY);
-    }
-    if sr.key != artifact_key(h, e.krate, e.version) {
-        return Err(refuse::SUBJECT);
-    }
-    v.accept().answer(&sr.reading.seat, &sr.reading.submitter, sr.reading.appraisal.as_ref()).map_err(refusal)?;
+    v.accept().answer(&r.seat, &r.submitter, r.appraisal.as_ref()).map_err(refusal)?;
     if e.state != WANTED {
         return Err(refuse::NOT_WANTED);
     }
-    if pqtlsn_sol_wire::accept::listed(e.counted, &sr.reading.seat) {
+    if pqtlsn_sol_wire::accept::listed(e.counted, &r.seat) {
         return Err(refuse::COUNTED);
     }
     let quorum = usize::from(v.quorum());
@@ -683,10 +747,10 @@ pub fn fill<H: Keccak>(h: &H, d: &mut [u8], index: usize, sr: &SeatReading, sr_a
     let (checksum, count) = (e.checksum, e.count());
     let pay = if state == OPEN { u64_at(d, layout::BOUNTY) } else { 0 };
     let at = layout::HEAD_LEN + index * v.entry_len();
-    let agreed = sr.reading.checksum == checksum;
+    let agreed = r.checksum == checksum;
     let mut new_state = state;
     if agreed {
-        put(d, at + E::COUNTED + 32 * count, &sr.reading.seat);
+        put(d, at + E::COUNTED + 32 * count, &r.seat);
         d[at + E::COUNT] = (count + 1) as u8;
         if count + 1 >= quorum {
             d[at + E::STATE] = PRESENT;
@@ -698,8 +762,8 @@ pub fn fill<H: Keccak>(h: &H, d: &mut [u8], index: usize, sr: &SeatReading, sr_a
     } else {
         d[at + E::STATE] = MISMATCH;
         put(d, layout::FAIL_ENTRY, &(index as u32).to_le_bytes());
-        put(d, layout::FAIL_ADDRESS, sr_at);
-        put(d, layout::FAIL_READING, &sr.to_bytes());
+        put(d, layout::FAIL_REQUESTER, requester.unwrap_or(&[0; 32]));
+        put(d, layout::FAIL_READING, &r.to_bytes());
         new_state = FAILED;
     }
     if pay > 0 {
@@ -801,8 +865,8 @@ pub struct Flagged {
 }
 
 /// `Flag` at `slot`: `ev` (a reading of `kind` of entry `index`) into flag account bytes `f`
-/// (zero if new, [`layout::flag::LEN`] bytes at its address with `bump`), and attestation `d`'s
-/// counts.
+/// (zero if new, [`layout::flag::len`]`(quorum)` bytes at its address with `bump`), and attestation
+/// `d`'s counts.
 /// * A positive reading from an accepted seat (and prover: the caller checked both against the
 ///   attestation's lists) not counted yet is kept as that seat's evidence; at `quorum` seats the
 ///   flag is CONFIRMED, and if the attestation is sealed, the watch has not
@@ -818,11 +882,11 @@ pub fn flag(d: &mut [u8], f: &mut [u8], attestation: &[u8; 32], index: usize, ki
     if kind != YANKED && kind != ADVISORY {
         return Err(refuse::KIND);
     }
-    if f.len() != F::LEN {
+    let quorum = v.quorum();
+    if f.len() != F::len(usize::from(quorum)) {
         return Err(refuse::ACCOUNT);
     }
     v.entry(index).ok_or(refuse::INDEX)?;
-    let quorum = v.quorum();
     let created = f[..8] == [0; 8];
     if created {
         if !ev.listed {
@@ -844,9 +908,9 @@ pub fn flag(d: &mut [u8], f: &mut [u8], attestation: &[u8; 32], index: usize, ki
     {
         return Err(refuse::ACCOUNT);
     }
-    let n = usize::from(f[F::N_COUNTED]).min(layout::MAX_QUORUM);
+    let n = usize::from(f[F::N_COUNTED]).min(usize::from(quorum));
     let seen = (0..n).any(|j| f[F::EVIDENCE + j * F::EV_LEN..F::EVIDENCE + j * F::EV_LEN + 32] == ev.seat);
-    let counts = ev.listed && !seen && n < layout::MAX_QUORUM;
+    let counts = ev.listed && !seen && n < usize::from(quorum);
     let newer = ev.date > u64_at(f, F::LATEST_DATE);
     if !counts && !newer {
         return Err(refuse::NOTHING_NEW);
@@ -901,14 +965,42 @@ pub fn flag(d: &mut [u8], f: &mut [u8], attestation: &[u8; 32], index: usize, ki
     Ok(out)
 }
 
+/// `Sweep`: an OSV batch reading dated `date` of entries `first .. first + n` of attestation `d`
+/// (the caller checked it is one, under the OSV sentry's keys and the attestation's lists), `listed(i)`
+/// whether it names an advisory for entry `first + i`. Each covered entry whose recorded reading is
+/// older takes this one's date and answer: a version OSV lists nothing for is recorded as such, dated.
+/// How many entries changed; refused if none did.
+pub fn sweep(d: &mut [u8], first: usize, n: usize, date: u64, listed: &dyn Fn(usize) -> Result<bool, u32>) -> Result<usize, u32> {
+    use layout::entry as E;
+    let v = View::new(d).ok_or(refuse::ACCOUNT)?;
+    let _ = v.names(first, n).ok_or(refuse::INDEX)?;
+    let stride = v.entry_len();
+    let mut changed = 0;
+    for i in 0..n {
+        let at = layout::HEAD_LEN + (first + i) * stride;
+        if u64_at(d, at + E::ADVISORY_DATE) >= date {
+            continue;
+        }
+        put(d, at + E::ADVISORY_DATE, &date.to_le_bytes());
+        d[at + E::ADVISORY] = if listed(i)? { ADV_LISTED } else { ADV_NONE };
+        changed += 1;
+    }
+    if changed == 0 {
+        return Err(refuse::NOTHING_NEW);
+    }
+    Ok(changed)
+}
+
 /// A flag as stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlagView<'a>(pub &'a [u8]);
 
 impl<'a> FlagView<'a> {
+    /// `None` unless `f` is a flag of a quorum from 1 to [`layout::MAX_QUORUM`] (its length says).
     #[must_use]
     pub fn new(f: &'a [u8]) -> Option<Self> {
-        (f.len() == layout::flag::LEN && f[..8] == layout::flag::MAGIC).then_some(Self(f))
+        let q = f.len().checked_sub(layout::flag::EVIDENCE)? / layout::flag::EV_LEN;
+        (f[..8.min(f.len())] == layout::flag::MAGIC && (1..=layout::MAX_QUORUM).contains(&q) && f.len() == layout::flag::len(q)).then_some(Self(f))
     }
     #[must_use]
     pub fn attestation(&self) -> [u8; 32] {
@@ -929,7 +1021,7 @@ impl<'a> FlagView<'a> {
     /// How many seats gave a reading showing it.
     #[must_use]
     pub fn n_counted(&self) -> usize {
-        usize::from(self.0[layout::flag::N_COUNTED]).min(layout::MAX_QUORUM)
+        usize::from(self.0[layout::flag::N_COUNTED]).min((self.0.len() - layout::flag::EVIDENCE) / layout::flag::EV_LEN)
     }
     #[must_use]
     pub fn id(&self) -> &'a [u8] {

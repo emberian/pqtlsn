@@ -30,23 +30,22 @@
 //!   the server name never change. Removing a measurement or raising a floor refuses new readings
 //!   from those seats; what was recorded stays;
 //! * 2 `Track {crate_len u8, crate, version_len u8, version}` `[payer s w, sentry, artifact w,
-//!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`;
-//! * 3 `Record {}` `[caller s, sentry, artifact w, request, seat_record]` and optionally `[payer s
-//!   w, seat_reading w, system]`, anyone: a fresh reading ([`layout::sentry::MAX_AGE`]), compared
-//!   with the first one the artifact holds. `seat_record` is the base program's attestation account
-//!   of the request's seat (`["attest", seat]`; it need not exist): an attested seat's appraisal is
-//!   read from it and kept with the reading. With the optional accounts, the seat's reading
-//!   `["reading", artifact, seat, prover]` ([`layout::seat_reading`], `prover` the request's
-//!   submitter) is created, the payer paying its rent, if that seat has none through that prover (a
-//!   later one leaves it as it is). Keyed by the prover too, so that a reading through a prover one
-//!   application does not list never takes the place of the seat's reading through one it does;
-//! * 4 `Contradict {}` `[caller s, sentry, artifact w, request_a, request_b, seat_record_a,
-//!   seat_record_b]`, anyone: any two readings, of any age, that contradict each other;
-//! * 5 `CloseReading {}` `[payer s w, seat_reading w]`: the payer of a seat's reading takes its
-//!   rent back. A TD seat is a new address at every boot, so seat readings are per seat and never
-//!   reused; whoever paid for one closes it once nothing it serves still wants it (a lockfile
-//!   attestation keeps the seats it counted, not their readings). A (seat, prover) with no reading
-//!   may be recorded again.
+//!   system]`, anyone: the artifact `["artifact", sentry, Keccak(crate 0 version)]`, of
+//!   [`layout::artifact::len`] bytes (its first and latest readings and its names);
+//! * 3 `Record {}` `[caller s w, sentry, artifact w, request, seat_record, system]`, anyone: a fresh
+//!   reading ([`layout::sentry::MAX_AGE`]), compared with the first one the artifact holds.
+//!   `seat_record` is the base program's attestation account of the request's seat (`["attest",
+//!   seat]`; it need not exist): an attested seat's appraisal is read from it and kept with the
+//!   reading. The first yank grows the artifact by its slot ([`layout::artifact::YANK_LEN`]), the
+//!   caller paying its rent;
+//! * 4 `Contradict {}` `[caller s w, sentry, artifact w, request_a, request_b, seat_record_a,
+//!   seat_record_b, system]`, anyone: any two readings, of any age, that contradict each other. The
+//!   first alarm grows the artifact by the alarm's slots ([`layout::artifact::ALARM_LEN`]), the
+//!   caller paying; `Record` raising one does the same.
+//!
+//! Nothing the sentry keeps is per seat: an application that counts seats' readings reads each
+//! request itself while it is open (`sol/lockfile` `Fill`), or the artifact's first and latest
+//! readings.
 #![cfg_attr(target_os = "solana", no_std)]
 
 use pqtlsn_sol_extract::{Query, Seg, TYPE_BOOL, TYPE_STRING};
@@ -96,74 +95,79 @@ pub mod layout {
         pub const SEED: &[u8] = b"sentry";
     }
 
-    /// One (crate, version) and what was read of it.
+    /// One (crate, version) and what was read of it: its first and latest readings and its names
+    /// ([`len`] bytes), then, once needed, the first yanked reading ([`YANK_LEN`]) and the first
+    /// alarm ([`ALARM_LEN`]). Its length says which slots it has.
     pub mod artifact {
-        pub const MAGIC: [u8; 8] = *b"PQRSART2";
+        pub const MAGIC: [u8; 8] = *b"PQRSART3";
         pub const SENTRY: usize = 8; // 32
-        /// `pqtlsn_wire::digest::template_digest` of [`crate::encoded_template`], computed at
-        /// `Track`.
-        pub const TEMPLATE: usize = 40; // 32
-        pub const BUMP: usize = 72; // u8
-        pub const CRATE_LEN: usize = 73; // u8
-        pub const VERSION_LEN: usize = 74; // u8
+        pub const BUMP: usize = 40; // u8
+        pub const CRATE_LEN: usize = 41; // u8
+        pub const VERSION_LEN: usize = 42; // u8
         /// 0, or the kind of the first alarm raised ([`crate::ALARM_CHANGED`],
         /// [`crate::ALARM_REPUBLISHED`]); it is never cleared.
-        pub const ALARM: usize = 75; // u8
+        pub const ALARM: usize = 43; // u8
         /// The `yanked` value of the latest reading.
-        pub const YANKED: usize = 76; // u8
-        pub const COUNT: usize = 80; // u32, readings recorded
-        pub const ALARM_COUNT: usize = 84; // u32, contradictions found (the first is kept)
+        pub const YANKED: usize = 44; // u8
+        pub const COUNT: usize = 48; // u32, readings recorded
+        pub const ALARM_COUNT: usize = 52; // u32, contradictions found (the first is kept)
         /// The first reading recorded ([`crate::Reading`], [`crate::Reading::LEN`] bytes).
-        pub const FIRST: usize = 88;
+        pub const FIRST: usize = 56;
         /// The reading with the latest `Date`.
         pub const LATEST: usize = FIRST + crate::Reading::LEN;
-        /// The first reading with `yanked` true (all zero until there is one).
-        pub const FIRST_YANKED: usize = LATEST + crate::Reading::LEN;
-        /// The first alarm's two readings, the stored one first.
-        pub const ALARM_A: usize = FIRST_YANKED + crate::Reading::LEN;
-        pub const ALARM_B: usize = ALARM_A + crate::Reading::LEN;
-        pub const ALARM_SLOT: usize = ALARM_B + crate::Reading::LEN; // u64
-        /// Who sent the instruction that raised it.
-        pub const ALARM_BY: usize = ALARM_SLOT + 8; // 32
-        pub const CRATE: usize = ALARM_BY + 32; // MAX_CRATE
-        pub const VERSION: usize = CRATE + MAX_CRATE; // MAX_VERSION
-        pub const LEN: usize = VERSION + MAX_VERSION;
+        /// The crate's name, then the version's, exactly their lengths.
+        pub const NAMES: usize = LATEST + crate::Reading::LEN;
+        /// The first reading with `yanked` true, at [`yank_at`]: added by the first yank.
+        pub const YANK_LEN: usize = crate::Reading::LEN;
+        /// The first alarm's two readings (the stored one first), its slot u64 and who raised it
+        /// (32), at [`alarm_at`]: added by the first alarm.
+        pub const ALARM_LEN: usize = 2 * crate::Reading::LEN + 8 + 32;
         /// crates.io's limit on a crate name.
         pub const MAX_CRATE: usize = 64;
         pub const MAX_VERSION: usize = 64;
         pub const SEED: &[u8] = b"artifact";
-    }
 
-    /// The first reading one seat gave of one artifact through one prover, and who asked for it:
-    /// what a dependency attestation (`sol/lockfile`) counts and whom it pays. At
-    /// `["reading", artifact, seat, prover]`. Never changed while it exists; its payer may close it
-    /// (`CloseReading`).
-    pub mod seat_reading {
-        pub const MAGIC: [u8; 8] = *b"PQRSSRD2";
-        pub const SENTRY: usize = 8; // 32
-        pub const ARTIFACT: usize = 40; // 32
-        /// [`crate::artifact_key`] of its (crate, version).
-        pub const KEY: usize = 72; // 32
-        pub const BUMP: usize = 104; // u8
-        /// The slot it was recorded.
-        pub const SLOT: usize = 112; // u64
-        /// The requester of the sol-pqtlsn request the reading came from.
-        pub const REQUESTER: usize = 120; // 32
-        /// Who paid its rent, and may close it.
-        pub const PAYER: usize = 152; // 32
-        /// The reading ([`crate::Reading`]; its `seat` and `submitter` are the seat and the
-        /// prover of the address).
-        pub const READING: usize = 184;
-        pub const LEN: usize = READING + crate::Reading::LEN;
-        pub const SEED: &[u8] = b"reading";
+        /// An artifact's bytes for names of `names` bytes, with neither added slot.
+        #[must_use]
+        pub const fn len(names: usize) -> usize {
+            NAMES + names
+        }
+        /// Where the first yanked reading is, for names of `names` bytes.
+        #[must_use]
+        pub const fn yank_at(names: usize) -> usize {
+            len(names)
+        }
+        /// Where the first alarm is, for names of `names` bytes.
+        #[must_use]
+        pub const fn alarm_at(names: usize) -> usize {
+            yank_at(names) + YANK_LEN
+        }
+        /// The bytes an artifact needs for names of `names` bytes, with the yank slot and, with
+        /// `alarm`, the alarm's (which comes after the yank's).
+        #[must_use]
+        pub const fn need(names: usize, yank: bool, alarm: bool) -> usize {
+            if alarm {
+                alarm_at(names) + ALARM_LEN
+            } else if yank {
+                alarm_at(names)
+            } else {
+                len(names)
+            }
+        }
+        /// Whether `n` is a length an artifact with names of `names` bytes may have.
+        #[must_use]
+        pub const fn valid_len(n: usize, names: usize) -> bool {
+            n == need(names, false, false) || n == need(names, true, false) || n == need(names, true, true)
+        }
     }
 }
 
 /// crates.io's per-version API document.
 pub const SOURCE_CRATES_IO: u8 = 1;
-/// OSV's advisories for one crates.io version: `POST /v1/query` with a public body naming it
-/// ([`request_text`]). A sentry of this source holds OSV's pinned keys and seats (for a lockfile
-/// attestation's advisory flags); it tracks and records nothing itself.
+/// OSV's advisories for a list of crates.io versions in one session: `POST /v1/querybatch` with a
+/// public body naming them ([`osv_batch_body`]), read by list queries ([`osv_batch_query`]). A
+/// sentry of this source holds OSV's pinned keys and seats (for a lockfile attestation's advisory
+/// readings); it tracks and records nothing itself.
 pub const SOURCE_OSV: u8 = 2;
 
 pub const ALARM_CHANGED: u8 = 1;
@@ -202,8 +206,6 @@ pub mod refuse {
     pub const FLOOR: u32 = 17;
     /// The request's submitter is not a prover the terms list.
     pub const PROVER: u32 = 18;
-    /// `CloseReading` by another than the reading's payer.
-    pub const NOT_PAYER: u32 = 19;
 }
 
 /// The refusal code of an [`Accept`] refusal.
@@ -250,57 +252,26 @@ pub fn valid_host(h: &[u8]) -> bool {
         && h.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
 }
 
-/// The request a reading sends, written to `out`, its length returned; `None` for a name the
-/// source does not read. Its `User-Agent: pqtlsn/0.1` names the application, as crates.io's data
+/// The request a crates.io reading sends ([`SOURCE_CRATES_IO`]), written to `out`, its length
+/// returned; `None` for another source or a name it does not read: the GET
+/// `pqtlsn_tls::http::build_get_request` builds for `https://<host>/api/v1/crates/<crate>/<version>`
+/// with no extra header. Its `User-Agent: pqtlsn/0.1` names the application, as crates.io's data
 /// access policy asks of API clients, and nothing else.
-/// * [`SOURCE_CRATES_IO`]: the GET `pqtlsn_tls::http::build_get_request` builds for
-///   `https://<host>/api/v1/crates/<crate>/<version>` with no extra header;
-/// * [`SOURCE_OSV`]: the POST `pqtlsn_tls::http::build_post_request` builds for
-///   `https://<host>/v1/query` with no extra header and the body [`osv_body`]. The body, and so the
-///   crate and version, are part of the template: a reading is about the version its template
-///   names, whatever the response says.
 #[must_use]
 pub fn request_text(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
-    if !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
+    if source != SOURCE_CRATES_IO || !valid_host(host) || !valid_crate(krate) || !valid_version(version) {
         return None;
     }
-    let mut body = [0u8; MAX_OSV_BODY];
-    let mut len = [0u8; 3];
-    let parts: [&[u8]; 10] = match source {
-        SOURCE_CRATES_IO => [
-            b"GET /api/v1/crates/",
-            krate,
-            b"/",
-            version,
-            b" HTTP/1.1\r\nHost: ",
-            host,
-            b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
-            b"Connection: close\r\n\r\n",
-            b"",
-            b"",
-        ],
-        SOURCE_OSV => {
-            let n = osv_body(krate, version, &mut body)?;
-            // At most MAX_OSV_BODY (< 1000) bytes: three digits, no leading zero.
-            let d = if n >= 100 { 3 } else { 2 };
-            for (i, c) in len[..d].iter_mut().enumerate() {
-                *c = b'0' + ((n / 10usize.pow((d - 1 - i) as u32)) % 10) as u8;
-            }
-            [
-                b"POST /v1/query HTTP/1.1\r\nHost: ",
-                host,
-                b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: ",
-                &len[..d],
-                b"\r\nConnection: close\r\n\r\n",
-                &body[..n],
-                b"",
-                b"",
-                b"",
-                b"",
-            ]
-        }
-        _ => return None,
-    };
+    let parts: [&[u8]; 8] = [
+        b"GET /api/v1/crates/",
+        krate,
+        b"/",
+        version,
+        b" HTTP/1.1\r\nHost: ",
+        host,
+        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\n",
+        b"Connection: close\r\n\r\n",
+    ];
     let mut at = 0;
     for p in parts {
         out.get_mut(at..at + p.len())?.copy_from_slice(p);
@@ -309,28 +280,118 @@ pub fn request_text(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: 
     Some(at)
 }
 
-/// The longest [`osv_body`].
-pub const MAX_OSV_BODY: usize = 256;
+/// The start of an OSV batch's body and of its first query.
+const OSV_BATCH_START: &[u8] = b"{\"queries\":[{\"package\":{\"purl\":\"pkg:cargo/";
+/// Between two queries.
+const OSV_BATCH_NEXT: &[u8] = b"\"}},{\"package\":{\"purl\":\"pkg:cargo/";
+/// After the last query.
+const OSV_BATCH_END: &[u8] = b"\"}}]}";
 
-/// OSV's query for one crates.io version, `{"package":{"name":"<crate>","ecosystem":"crates.io"},
-/// "version":"<version>"}` (no whitespace), written to `out`; the names need no JSON escaping
-/// ([`valid_crate`], [`valid_version`]).
-#[must_use]
-pub fn osv_body(krate: &[u8], version: &[u8], out: &mut [u8]) -> Option<usize> {
-    if !valid_crate(krate) || !valid_version(version) {
+/// The body of an OSV batch reading of `entries` (crate, version), in order, handed to `emit` piece
+/// by piece (no piece allocated: the names are borrowed): `{"queries":[{"package":{"purl":
+/// "pkg:cargo/<crate>@<version>"}},...]}`, no whitespace, a `+` of a version written `%2B` (purl's
+/// encoding of it). Query *k* is entry *k*. `None` (after some pieces) for no entry, or a name the
+/// sentry does not read ([`valid_crate`], [`valid_version`]: neither needs JSON escaping, and `+` is
+/// the only version character a purl encodes).
+pub fn osv_batch_body<'a, I, F>(entries: I, mut emit: F) -> Option<()>
+where
+    I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    F: FnMut(&'a [u8]),
+{
+    let mut first = true;
+    for (krate, version) in entries {
+        if !valid_crate(krate) || !valid_version(version) {
+            return None;
+        }
+        emit(if first { OSV_BATCH_START } else { OSV_BATCH_NEXT });
+        first = false;
+        emit(krate);
+        emit(b"@");
+        let mut rest = version;
+        while let Some(k) = rest.iter().position(|&b| b == b'+') {
+            emit(&rest[..k]);
+            emit(b"%2B");
+            rest = &rest[k + 1..];
+        }
+        emit(rest);
+    }
+    if first {
         return None;
     }
-    let parts: [&[u8]; 5] = [b"{\"package\":{\"name\":\"", krate, b"\",\"ecosystem\":\"crates.io\"},\"version\":\"", version, b"\"}"];
+    emit(OSV_BATCH_END);
+    Some(())
+}
+
+/// Bytes of [`osv_batch_body`] for `entries`.
+#[must_use]
+pub fn osv_batch_body_len<'a>(entries: impl IntoIterator<Item = (&'a [u8], &'a [u8])>) -> Option<usize> {
+    let mut n = 0usize;
+    osv_batch_body(entries, |p| n += p.len())?;
+    Some(n)
+}
+
+/// The longest [`osv_batch_head`].
+pub const MAX_BATCH_HEAD: usize = 160;
+
+/// The request line and headers of an OSV batch reading with a body of `body_len` bytes, into
+/// `out`: the POST `pqtlsn_tls::http::build_post_request` builds for `https://<host>/v1/querybatch`
+/// with no extra header.
+#[must_use]
+pub fn osv_batch_head(host: &[u8], body_len: usize, out: &mut [u8; MAX_BATCH_HEAD]) -> Option<usize> {
+    if !valid_host(host) || body_len == 0 || body_len > MAX_BATCH_TEMPLATE {
+        return None;
+    }
+    let mut digits = [0u8; 5];
+    let mut d = 0;
+    let mut v = body_len;
+    while v > 0 || d == 0 {
+        digits[4 - d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
+    }
+    let parts: [&[u8]; 5] = [
+        b"POST /v1/querybatch HTTP/1.1\r\nHost: ",
+        host,
+        b"\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: ",
+        &digits[5 - d..],
+        b"\r\nConnection: close\r\n\r\n",
+    ];
     let mut at = 0;
     for p in parts {
         out.get_mut(at..at + p.len())?.copy_from_slice(p);
         at += p.len();
     }
     Some(at)
+}
+
+/// The longest batch request text: one request record (`pqtlsn_wire::records::MAX_REQUEST_RECORD`).
+pub const MAX_BATCH_TEMPLATE: usize = pqtlsn_wire::records::MAX_REQUEST_RECORD;
+
+/// Every piece hashed for the template digest of an OSV batch reading of `entries` at `host`, in
+/// order, handed to `emit` (`pqtlsn_wire::digest::template_digest` of the encoded request `u32 len
+/// || head || body || u32 0`: the domain, the length, the head ([`osv_batch_head`], written into
+/// `head`), the body's pieces ([`osv_batch_body`]), four zeros), so that a program hashes them in
+/// one call from wherever it keeps the piece list. `None` for what [`osv_batch_body`] refuses or a
+/// request longer than [`MAX_BATCH_TEMPLATE`].
+pub fn osv_batch_template<'a, I, F>(host: &[u8], entries: I, head: &'a mut [u8; MAX_BATCH_HEAD], len: &'a mut [u8; 4], mut emit: F) -> Option<()>
+where
+    I: IntoIterator<Item = (&'a [u8], &'a [u8])> + Clone,
+    F: FnMut(&'a [u8]),
+{
+    let body = osv_batch_body_len(entries.clone())?;
+    let h = osv_batch_head(host, body, head)?;
+    let text = h.checked_add(body).filter(|&n| n <= MAX_BATCH_TEMPLATE)?;
+    *len = u32::try_from(text).ok()?.to_be_bytes();
+    emit(pqtlsn_wire::digest::TEMPLATE_DOMAIN);
+    emit(&len[..]);
+    emit(&head[..h]);
+    osv_batch_body(entries, &mut emit)?;
+    emit(&[0; 4]);
+    Some(())
 }
 
 /// [`request_text`] in the template encoding (`pqtlsn_tls::request::encode_template` with no
-/// private range): `u32 len || text || u32 0`, big-endian.
+/// private range): `u32 len || text || u32 0`, big-endian (crates.io readings).
 #[must_use]
 pub fn encoded_template(source: u8, host: &[u8], krate: &[u8], version: &[u8], out: &mut [u8; MAX_REQUEST + 8]) -> Option<usize> {
     let n = request_text(source, host, krate, version, &mut out[4..4 + MAX_REQUEST])?;
@@ -353,22 +414,12 @@ pub fn artifact_key<H: Keccak>(h: &H, krate: &[u8], version: &[u8]) -> [u8; 32] 
     h.hashv(&[krate, &[0], version])
 }
 
-/// Query `k` of a reading, over `application/json` with a `Date` required: `/version/crate`,
-/// `/version/num`, `/version/checksum` (the SHA-256 of the `.crate` file), `/version/created_at`
-/// (strings) and `/version/yanked` (bool), for `k` 0 to 4.
-///
-/// [`SOURCE_OSV`] has one query, `/vulns/0/id` (the first advisory's id, a string, over a body of
-/// at most [`MAX_OSV_RESPONSE`] bytes): a version OSV knows no advisory for is answered `{}`, an
-/// authenticated absence (`pqtlsn_sol_wire::account::negative`).
+/// Query `k` of a crates.io reading, over `application/json` with a `Date` required:
+/// `/version/crate`, `/version/num`, `/version/checksum` (the SHA-256 of the `.crate` file),
+/// `/version/created_at` (strings) and `/version/yanked` (bool), for `k` 0 to 4.
 #[must_use]
 #[inline(never)]
 pub fn query(source: u8, k: usize) -> Option<[u8; Query::SIZE]> {
-    if source == SOURCE_OSV {
-        return (k == 0)
-            .then(|| Query::json(CONTENT_TYPE, &[Seg::Key(b"vulns"), Seg::Index(0), Seg::Key(b"id")], TYPE_STRING, MAX_OSV_RESPONSE, true).ok())
-            .flatten()
-            .map(|q| q.encode());
-    }
     if source != SOURCE_CRATES_IO {
         return None;
     }
@@ -383,18 +434,101 @@ pub fn query(source: u8, k: usize) -> Option<[u8; Query::SIZE]> {
     Query::json(CONTENT_TYPE, &[Seg::Key(b"version"), Seg::Key(key)], ty, MAX_BODY, true).ok().map(|q| q.encode())
 }
 
-/// How many queries a reading of `source` asks ([`query`]).
+/// How many queries a reading of `source` asks ([`query`]); an OSV batch asks a list of its own
+/// ([`osv_batch_ranges`]).
 #[must_use]
 pub const fn n_queries(source: u8) -> usize {
     match source {
         SOURCE_CRATES_IO => N_QUERIES,
-        SOURCE_OSV => 1,
         _ => 0,
     }
 }
 
-/// OSV's response limit: an answer listing many advisories is several kB per advisory.
+/// OSV's response limit for a batch (its answer lists ids and dates only, about 70 bytes an
+/// advisory).
 pub const MAX_OSV_RESPONSE: u32 = 60_000;
+
+/// List query `/results/*/vulns/0/id` over the results `first .. first + count` of an OSV batch:
+/// each result's first advisory id (a string), the absent ones authenticated negatives
+/// (`pqtlsn_sol_extract::EXTRACT_EACH`), over `application/json` with a `Date` required.
+#[must_use]
+#[inline(never)]
+pub fn osv_batch_query(first: u32, count: u16) -> Option<[u8; Query::SIZE]> {
+    let path = [Seg::Key(b"results"), Seg::Each, Seg::Key(b"vulns"), Seg::Index(0), Seg::Key(b"id")];
+    Query::each(CONTENT_TYPE, &path, first, count, TYPE_STRING, MAX_OSV_RESPONSE, true).ok().map(|q| q.encode())
+}
+
+/// The output room of one list query: 128 bytes less its 2-byte count.
+pub const LIST_ROOM: usize = pqtlsn_sol_extract::MAX_VALUE - 2;
+
+/// Whether the request's query bytes (`asked`, from its first query on, `n` of them) are list
+/// queries ([`osv_batch_query`]) whose ranges tile the batch's `entries` results, in order from 0.
+#[inline(never)]
+fn osv_batch_queries_ok(asked: &[u8], n: u8, entries: usize) -> bool {
+    use pqtlsn_sol_wire::account::request::{MAX_QUERIES, QUERY_STRIDE};
+    let n = usize::from(n);
+    if n == 0 || n > MAX_QUERIES {
+        return false;
+    }
+    let mut next = 0usize;
+    for k in 0..n {
+        let Some(bytes) = asked.get(k * QUERY_STRIDE..k * QUERY_STRIDE + Query::SIZE) else { return false };
+        let Ok(q) = Query::decode(bytes) else { return false };
+        if q.range_offset as usize != next || osv_batch_query(q.range_offset, q.range_len).as_ref().map(|w| &w[..]) != Some(bytes) {
+            return false;
+        }
+        next += usize::from(q.range_len);
+    }
+    next == entries
+}
+
+/// The ranges a batch of `entries` results is read in, each `(first, count)`: at most
+/// `MAX_QUERIES` (8) contiguous ranges from 0, each one's expected items (`expected[i]`: the length
+/// of result *i*'s first advisory id as the reader's ordinary poll saw it, 0 for none) fitting
+/// [`LIST_ROOM`] with `slack` bytes to spare. `None` if they cannot.
+#[must_use]
+pub fn osv_batch_ranges(expected: &[usize], slack: usize) -> Option<Ranges> {
+    let mut out = Ranges::default();
+    let room = LIST_ROOM.checked_sub(slack)?;
+    let (mut start, mut used) = (0usize, 0usize);
+    for (i, &len) in expected.iter().enumerate() {
+        let item = if len == 0 { 0 } else { 3 + len };
+        if item > room {
+            return None;
+        }
+        // A range ends where the next item would not fit, or at 65,535 results.
+        if used + item > room || i - start == usize::from(u16::MAX) {
+            out.push(start as u32, (i - start) as u16)?;
+            (start, used) = (i, 0);
+        }
+        used += item;
+    }
+    if expected.is_empty() {
+        return None;
+    }
+    out.push(start as u32, (expected.len() - start) as u16)?;
+    Some(out)
+}
+
+/// The ranges of a batch's list queries ([`osv_batch_ranges`]), at most `MAX_QUERIES`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ranges {
+    n: usize,
+    r: [(u32, u16); pqtlsn_sol_wire::account::request::MAX_QUERIES],
+}
+
+impl Ranges {
+    /// Add one; `None` past `MAX_QUERIES`.
+    pub fn push(&mut self, first: u32, count: u16) -> Option<()> {
+        *self.r.get_mut(self.n)? = (first, count);
+        self.n += 1;
+        Some(())
+    }
+    #[must_use]
+    pub fn as_slice(&self) -> &[(u32, u16)] {
+        &self.r[..self.n]
+    }
+}
 
 /// Every query of a reading, in order ([`query`]); a request carries them concatenated. The
 /// first [`n_queries`] are the source's (the rest zero).
@@ -660,9 +794,9 @@ pub fn valid_advisory_id(v: &[u8]) -> bool {
     !v.is_empty() && v.len() <= MAX_ADVISORY_ID && v.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
 }
 
-/// One OSV reading of a crates.io version.
+/// One OSV batch reading ([`batch_of`]): who served and proved it, and when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Advisory {
+pub struct Batch {
     pub request: [u8; 32],
     pub seat: [u8; 32],
     /// The request's submitter.
@@ -674,74 +808,121 @@ pub struct Advisory {
     pub date: u64,
     /// The slot the request concluded.
     pub slot: u64,
-    /// The first advisory's id ([`valid_advisory_id`]), its length in `id_len`; `id_len` 0: OSV
-    /// listed none (an authenticated absence of `/vulns/0/id` in a 200 response).
-    pub id: [u8; MAX_ADVISORY_ID],
-    pub id_len: u8,
-}
-
-impl Advisory {
-    #[must_use]
-    pub fn listed(&self) -> bool {
-        self.id_len != 0
-    }
 }
 
 fn arr32(d: &[u8], at: usize) -> Option<[u8; 32]> {
     d.get(at..at + 32)?.try_into().ok()
 }
 
-/// The OSV reading in request account bytes `data` at address `request`, under `t` (source
-/// [`SOURCE_OSV`], `t.template` the digest of the template for the version in question; the caller
-/// has checked the account is the sentry's sol-pqtlsn program's at its own request address, and
-/// passes the seat's attestation account as `record` if it exists): a FULFILLED request names the
-/// first advisory, an UNANSWERED one whose query `/vulns/0/id` is absent from a dated 200 says OSV
-/// listed none. `t.krate` and `t.version` are not read: the template binds them.
-pub fn advisory_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64) -> Result<Advisory, u32> {
+/// The items of list result `v` (one query's output): its element count, then each `(index,
+/// value)`; `None` unless well formed, the indices strictly increasing within `first .. first +
+/// count`.
+fn list_items(v: &[u8], first: u32, count: u16) -> Option<(u16, impl Iterator<Item = (u32, &[u8])>)> {
+    let n = u16::from_le_bytes(v.get(..2)?.try_into().ok()?);
+    // Walk once to check the form, so the iterator below cannot meet a malformed item.
+    let (mut at, mut prev) = (2usize, None::<u32>);
+    while at < v.len() {
+        let ix = u32::from(u16::from_le_bytes(v.get(at..at + 2)?.try_into().ok()?));
+        let len = usize::from(*v.get(at + 2)?);
+        v.get(at + 3..at + 3 + len)?;
+        if ix < first || ix >= first + u32::from(count) || prev.is_some_and(|p| ix <= p) {
+            return None;
+        }
+        (prev, at) = (Some(ix), at + 3 + len);
+    }
+    let mut at = 2usize;
+    Some((
+        n,
+        core::iter::from_fn(move || {
+            let ix = u32::from(u16::from_le_bytes(v.get(at..at + 2)?.try_into().ok()?));
+            let len = usize::from(*v.get(at + 2)?);
+            let item = v.get(at + 3..at + 3 + len)?;
+            at += 3 + len;
+            Some((ix, item))
+        }),
+    ))
+}
+
+/// The OSV batch reading in request account bytes `data` at address `request`, under `t` (source
+/// [`SOURCE_OSV`]; `t.template` the digest of the batch of `entries` versions the caller expects,
+/// [`osv_batch_template`]; the caller has checked the account is the sentry's sol-pqtlsn program's
+/// at its own request address, and passes the seat's attestation account as `record` if it exists):
+/// FULFILLED, its queries list queries tiling the `entries` results ([`osv_batch_query`]), each
+/// answer counting exactly `entries` results and naming advisory ids ([`valid_advisory_id`]). Read
+/// each result with [`batch_hit`]. `t.krate` and `t.version` are not read: the template binds the
+/// versions.
+pub fn batch_of(data: &[u8], request: [u8; 32], t: &Terms<'_>, record: Option<&[u8]>, now: u64, entries: usize) -> Result<Batch, u32> {
     use account::request as rq;
     if t.source != SOURCE_OSV {
         return Err(refuse::TERMS);
     }
-    let (date, slot, id, id_len) = if let Some(ans) = account::answer(data) {
-        let v = account::result(data, 0).filter(|r| r.code == 0 && r.kind == TYPE_STRING).map(|r| r.value).ok_or(refuse::VALUE)?;
-        if !valid_advisory_id(v) {
-            return Err(refuse::VALUE);
-        }
-        let mut id = [0u8; MAX_ADVISORY_ID];
-        id[..v.len()].copy_from_slice(v);
-        (ans.date_unix, ans.slot, id, v.len() as u8)
-    } else if let Some(neg) = account::negative(data) {
-        if neg.query != 0 || neg.kind != account::NegativeKind::Absent {
-            return Err(refuse::VALUE);
-        }
-        (neg.date_unix, neg.slot, [0u8; MAX_ADVISORY_ID], 0)
-    } else {
-        return Err(refuse::NOT_FULFILLED);
-    };
-    if !rq::is_request(data) {
-        return Err(refuse::NOT_REQUEST);
-    }
-    if data[rq::REQUEST_SHAPE] != rq::SHAPE_JOINT {
+    let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
+    if ans.shape != rq::SHAPE_JOINT {
         return Err(refuse::POLICY);
     }
-    let server_id = arr32(data, rq::SERVER_ID).ok_or(refuse::NOT_REQUEST)?;
-    if !t.server_ids.contains(&server_id) {
+    if !t.server_ids.contains(&ans.server_id) {
         return Err(refuse::SERVER);
     }
-    if arr32(data, rq::TEMPLATE) != Some(t.template) {
+    if ans.template != t.template {
         return Err(refuse::TEMPLATE);
     }
-    if !same_queries(t.source, data.get(rq::QUERY..).ok_or(refuse::QUERIES)?, data[rq::N_QUERIES]) {
+    if !osv_batch_queries_ok(ans.query, ans.n_queries, entries) {
         return Err(refuse::QUERIES);
     }
-    let seat = arr32(data, rq::SEAT).ok_or(refuse::NOT_REQUEST)?;
     let submitter = arr32(data, rq::SUBMITTER).ok_or(refuse::NOT_REQUEST)?;
-    t.accept.answer(&seat, &submitter, appraisal(data, record, &t.root).as_ref()).map_err(refusal)?;
-    if date == 0 || date > now.saturating_add(FUTURE_S) {
+    t.accept.answer(&ans.seat, &submitter, appraisal(data, record, &t.root).as_ref()).map_err(refusal)?;
+    if ans.date_unix == 0 || ans.date_unix > now.saturating_add(FUTURE_S) {
         return Err(refuse::DATE);
     }
-    let requester = arr32(data, rq::REQUESTER).ok_or(refuse::NOT_REQUEST)?;
-    Ok(Advisory { request, seat, submitter, server_id, requester, date, slot, id, id_len })
+    for k in 0..usize::from(ans.n_queries) {
+        let r = account::result(data, k).filter(|r| r.code == 0 && r.kind == pqtlsn_sol_extract::TYPE_LIST).ok_or(refuse::VALUE)?;
+        let (first, count) = query_range(ans.query, k).ok_or(refuse::QUERIES)?;
+        let (n, mut items) = list_items(r.value, first, count).ok_or(refuse::VALUE)?;
+        if usize::from(n) != entries || !items.all(|(_, id)| valid_advisory_id(id)) {
+            return Err(refuse::VALUE);
+        }
+    }
+    Ok(Batch { request, seat: ans.seat, submitter, server_id: ans.server_id, requester: ans.requester, date: ans.date_unix, slot: ans.slot })
+}
+
+/// The range of list query `k` of a request's queries (`asked`, from its first on).
+fn query_range(asked: &[u8], k: usize) -> Option<(u32, u16)> {
+    use pqtlsn_sol_wire::account::request::QUERY_STRIDE;
+    let q = Query::decode(asked.get(k * QUERY_STRIDE..k * QUERY_STRIDE + Query::SIZE)?).ok()?;
+    Some((q.range_offset, q.range_len))
+}
+
+/// Every advisory a batch reading [`batch_of`] accepted names, in order, handed to `f` as (result
+/// index, first advisory id), in one pass; the results it does not name are its negatives.
+pub fn batch_hits(data: &[u8], mut f: impl FnMut(u32, &[u8])) -> Result<(), u32> {
+    let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
+    for k in 0..usize::from(ans.n_queries) {
+        let (first, count) = query_range(ans.query, k).ok_or(refuse::QUERIES)?;
+        let r = account::result(data, k).ok_or(refuse::VALUE)?;
+        let (_, items) = list_items(r.value, first, count).ok_or(refuse::VALUE)?;
+        for (ix, id) in items {
+            f(ix, id);
+        }
+    }
+    Ok(())
+}
+
+/// Result `i` of a batch reading [`batch_of`] accepted: OSV's first advisory id for version `i` of
+/// the batch, or `None` for none listed (an authenticated negative). `Err` for an index past the
+/// batch or a malformed account.
+pub fn batch_hit(data: &[u8], i: usize) -> Result<Option<&[u8]>, u32> {
+    let ans = account::answer(data).ok_or(refuse::NOT_FULFILLED)?;
+    let i = u32::try_from(i).map_err(|_| refuse::VALUE)?;
+    for k in 0..usize::from(ans.n_queries) {
+        let (first, count) = query_range(ans.query, k).ok_or(refuse::QUERIES)?;
+        if i < first || i >= first + u32::from(count) {
+            continue;
+        }
+        let r = account::result(data, k).ok_or(refuse::VALUE)?;
+        let (_, mut items) = list_items(r.value, first, count).ok_or(refuse::VALUE)?;
+        return Ok(items.find(|&(ix, _)| ix == i).map(|(_, id)| id));
+    }
+    Err(refuse::VALUE)
 }
 
 /// Whether two readings of one version contradict each other: another publication time
@@ -787,99 +968,96 @@ impl History {
         (alarm != 0).then_some(alarm)
     }
 
-    /// From an artifact's bytes.
+    /// From an artifact's bytes ([`layout::artifact`]).
     #[must_use]
     pub fn read(d: &[u8]) -> Option<Self> {
         use layout::artifact as A;
         let count = u32::from_le_bytes(d.get(A::COUNT..A::COUNT + 4)?.try_into().ok()?);
-        let fy = Reading::from_bytes(d.get(A::FIRST_YANKED..)?)?;
-        Some(Self {
-            count,
-            first: Reading::from_bytes(d.get(A::FIRST..)?)?,
-            latest: Reading::from_bytes(d.get(A::LATEST..)?)?,
-            first_yanked: (fy.request != [0; 32]).then_some(fy),
-        })
+        let first_yanked = match d.get(A::yank_at(names_len(d)?)..) {
+            Some(b) if b.len() >= Reading::LEN => Reading::from_bytes(b).filter(|r| r.request != [0; 32]),
+            _ => None,
+        };
+        Some(Self { count, first: Reading::from_bytes(d.get(A::FIRST..)?)?, latest: Reading::from_bytes(d.get(A::LATEST..)?)?, first_yanked })
     }
 
-    /// Into an artifact's bytes (with the latest `yanked` value).
+    /// Into an artifact's bytes (with the latest `yanked` value); `None` if a first yanked
+    /// reading has no slot yet ([`Self::need`]).
     pub fn write(&self, d: &mut [u8]) -> Option<()> {
         use layout::artifact as A;
+        let yank_at = A::yank_at(names_len(d)?);
         d.get_mut(A::COUNT..A::COUNT + 4)?.copy_from_slice(&self.count.to_le_bytes());
-        for (at, r) in [(A::FIRST, self.first), (A::LATEST, self.latest), (A::FIRST_YANKED, self.first_yanked.unwrap_or_default())] {
+        for (at, r) in [(A::FIRST, self.first), (A::LATEST, self.latest)] {
             d.get_mut(at..at + Reading::LEN)?.copy_from_slice(&r.to_bytes());
+        }
+        if let Some(y) = &self.first_yanked {
+            d.get_mut(yank_at..yank_at + Reading::LEN)?.copy_from_slice(&y.to_bytes());
         }
         *d.get_mut(A::YANKED)? = u8::from(self.latest.yanked);
         Some(())
     }
+
+    /// The bytes artifact `d` needs to hold this history and, with `alarm`, a first alarm.
+    #[must_use]
+    pub fn need(&self, d: &[u8], alarm: bool) -> Option<usize> {
+        let first_alarm = alarm && *d.get(layout::artifact::ALARM)? == 0;
+        let have = d.len();
+        let want = layout::artifact::need(names_len(d)?, self.first_yanked.is_some() || first_alarm, first_alarm);
+        Some(want.max(have))
+    }
+}
+
+/// The names' bytes of artifact `d` (crate and version).
+#[must_use]
+pub fn names_len(d: &[u8]) -> Option<usize> {
+    use layout::artifact as A;
+    Some(usize::from(*d.get(A::CRATE_LEN)?) + usize::from(*d.get(A::VERSION_LEN)?))
+}
+
+/// The crate and version artifact `d` is of.
+#[must_use]
+pub fn artifact_names(d: &[u8]) -> Option<(&[u8], &[u8])> {
+    use layout::artifact as A;
+    let (c, v) = (usize::from(*d.get(A::CRATE_LEN)?), usize::from(*d.get(A::VERSION_LEN)?));
+    Some((d.get(A::NAMES..A::NAMES + c)?, d.get(A::NAMES + c..A::NAMES + c + v)?))
+}
+
+/// The first alarm of artifact `d`, if one was raised: its kind, the two readings (the stored one
+/// first), the slot, who raised it.
+#[must_use]
+pub fn alarm(d: &[u8]) -> Option<(u8, Reading, Reading, u64, [u8; 32])> {
+    use layout::artifact as A;
+    let kind = *d.get(A::ALARM)?;
+    if kind == 0 {
+        return None;
+    }
+    let at = A::alarm_at(names_len(d)?);
+    let r = Reading::LEN;
+    Some((
+        kind,
+        Reading::from_bytes(d.get(at..)?)?,
+        Reading::from_bytes(d.get(at + r..)?)?,
+        u64::from_le_bytes(d.get(at + 2 * r..at + 2 * r + 8)?.try_into().ok()?),
+        arr32(d, at + 2 * r + 8)?,
+    ))
 }
 
 /// Store alarm `kind` between `stored` and `new` in artifact bytes `d`, raised by `by` at `slot`:
-/// the first alarm is kept, every one is counted.
+/// the first alarm is kept (`d` must hold its slots then: [`History::need`]), every one is counted.
 pub fn raise(d: &mut [u8], kind: u8, stored: &Reading, new: &Reading, slot: u64, by: &[u8; 32]) -> Option<()> {
     use layout::artifact as A;
+    let at = A::alarm_at(names_len(d)?);
     let n = u32::from_le_bytes(d.get(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.try_into().ok()?);
     d.get_mut(A::ALARM_COUNT..A::ALARM_COUNT + 4)?.copy_from_slice(&n.saturating_add(1).to_le_bytes());
     if *d.get(A::ALARM)? != 0 {
         return Some(());
     }
+    let r = Reading::LEN;
+    d.get_mut(at..at + r)?.copy_from_slice(&stored.to_bytes());
+    d.get_mut(at + r..at + 2 * r)?.copy_from_slice(&new.to_bytes());
+    d.get_mut(at + 2 * r..at + 2 * r + 8)?.copy_from_slice(&slot.to_le_bytes());
+    d.get_mut(at + 2 * r + 8..at + 2 * r + 40)?.copy_from_slice(by);
     d[A::ALARM] = kind;
-    d.get_mut(A::ALARM_A..A::ALARM_A + Reading::LEN)?.copy_from_slice(&stored.to_bytes());
-    d.get_mut(A::ALARM_B..A::ALARM_B + Reading::LEN)?.copy_from_slice(&new.to_bytes());
-    d.get_mut(A::ALARM_SLOT..A::ALARM_SLOT + 8)?.copy_from_slice(&slot.to_le_bytes());
-    d.get_mut(A::ALARM_BY..A::ALARM_BY + 32)?.copy_from_slice(by);
     Some(())
-}
-
-/// A seat's reading as [`layout::seat_reading`] stores it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct SeatReading {
-    pub sentry: [u8; 32],
-    pub artifact: [u8; 32],
-    pub key: [u8; 32],
-    pub bump: u8,
-    pub slot: u64,
-    pub requester: [u8; 32],
-    pub payer: [u8; 32],
-    pub reading: Reading,
-}
-
-impl SeatReading {
-    #[must_use]
-    pub fn to_bytes(&self) -> [u8; layout::seat_reading::LEN] {
-        use layout::seat_reading as R;
-        let mut o = [0u8; R::LEN];
-        o[..8].copy_from_slice(&R::MAGIC);
-        o[R::SENTRY..R::SENTRY + 32].copy_from_slice(&self.sentry);
-        o[R::ARTIFACT..R::ARTIFACT + 32].copy_from_slice(&self.artifact);
-        o[R::KEY..R::KEY + 32].copy_from_slice(&self.key);
-        o[R::BUMP] = self.bump;
-        o[R::SLOT..R::SLOT + 8].copy_from_slice(&self.slot.to_le_bytes());
-        o[R::REQUESTER..R::REQUESTER + 32].copy_from_slice(&self.requester);
-        o[R::PAYER..R::PAYER + 32].copy_from_slice(&self.payer);
-        o[R::READING..].copy_from_slice(&self.reading.to_bytes());
-        o
-    }
-
-    /// From an account's bytes: `None` unless it is [`layout::seat_reading::LEN`] bytes under its
-    /// magic.
-    #[must_use]
-    pub fn from_bytes(d: &[u8]) -> Option<Self> {
-        use layout::seat_reading as R;
-        if d.len() != R::LEN || d[..8] != R::MAGIC {
-            return None;
-        }
-        let a32 = |at: usize| -> [u8; 32] { d[at..at + 32].try_into().unwrap_or([0; 32]) };
-        Some(Self {
-            sentry: a32(R::SENTRY),
-            artifact: a32(R::ARTIFACT),
-            key: a32(R::KEY),
-            bump: d[R::BUMP],
-            slot: u64::from_le_bytes(d[R::SLOT..R::SLOT + 8].try_into().ok()?),
-            requester: a32(R::REQUESTER),
-            payer: a32(R::PAYER),
-            reading: Reading::from_bytes(&d[R::READING..])?,
-        })
-    }
 }
 
 // The panic handler is pqtlsn-sol-program's, also when this crate is a library of another program.

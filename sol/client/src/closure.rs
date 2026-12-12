@@ -545,48 +545,4 @@ tempfile.workspace = true
         let e = dup.unwrap_err();
         assert!(e.contains("two manifests of package app") && e.contains("programs/app/Cargo.toml") && e.contains("dup/Cargo.toml"), "{e}");
     }
-
-    #[test]
-    #[ignore]
-    fn scratch_candidates() {
-        let locks = "/Users/ember/dev/pqtlsn-research/watchtower-candidates";
-        let tomls = "/private/tmp/claude-501/-Users-ember-dev-qsag/01a2662c-e340-7422-9564-3e2c022fb288/scratchpad/data/tomls";
-        let json = std::fs::read_to_string("/Users/ember/dev/pqtlsn-research/watchtower-cost-2026-12-12/data/closure.json").unwrap();
-        let cands: [(&str, &str, &[(&str, &str)]); 3] = [
-            ("squads-v3", "squads-mpl", &[("squads-mpl", "squads-v3/programs__squads-mpl__Cargo.toml")]),
-            ("pyth-publisher-caps", "publisher-caps", &[("publisher-caps", "pyth-publisher-caps.toml")]),
-            (
-                "spl-token-2022",
-                "spl-token-2022",
-                &[
-                    ("spl-token-2022", "spl-token-2022/program__Cargo.toml"),
-                    ("spl-token-2022-interface", "spl-token-2022/interface__Cargo.toml"),
-                    ("spl-elgamal-registry-interface", "spl-token-2022/confidential__elgamal-registry-interface__Cargo.toml"),
-                    ("spl-token-confidential-transfer-ciphertext-arithmetic", "spl-token-2022/confidential__ciphertext-arithmetic__Cargo.toml"),
-                    ("spl-token-confidential-transfer-proof-extraction", "spl-token-2022/confidential__proof-extraction__Cargo.toml"),
-                ],
-            ),
-        ];
-        for (name, root, files) in cands {
-            let l = std::fs::read_to_string(format!("{locks}/{name}/Cargo.lock")).unwrap();
-            let m: HashMap<String, String> =
-                files.iter().map(|(k, f)| (k.to_string(), std::fs::read_to_string(format!("{tomls}/{f}")).unwrap())).collect();
-            for (level, man) in [("L0", HashMap::new()), ("L1", m)] {
-                let c = closure(&l, root, &man).unwrap();
-                let mine: Vec<String> = c.entries.iter().map(|e| format!("{} {}", e.krate, e.version)).collect();
-                let path = format!("/tmp/x");
-                let _ = path;
-                std::fs::write(format!("{tomls}/../closure-{name}-{level}.txt"), mine.join("\n")).unwrap();
-                println!(
-                    "{name} {level}: {} of {} entries; paths {:?} others {:?} unread {:?}",
-                    c.entries.len(),
-                    c.lockfile_entries,
-                    c.paths,
-                    c.others,
-                    c.unread
-                );
-            }
-        }
-        let _ = json;
-    }
 }

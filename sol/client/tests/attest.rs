@@ -1601,14 +1601,17 @@ fn test_pki_a_seat_nobody_listed_serves_the_watchtower_by_its_measurement_and_is
     // The sentry records it: the seat is accepted by its measurement, its appraisal kept.
     w.send("sentry Track", &[six.track(me, sentry, "serde", "1.0.215")]).unwrap_or_else(|(_, e)| panic!("{e}"));
     let art = six.artifact(&sentry, "serde", "1.0.215");
-    w.send("sentry Record", &[six.record(me, sentry, art, req, seat, Some(me))]).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let sr = lf::seat_reading(&SENTRY_ID, &art, &seat, &me);
-    let got = rs::SeatReading::from_bytes(&w.data(&sr)).unwrap();
-    assert_eq!((got.reading.seat, got.reading.checksum, got.reading.appraisal.map(|a| a.measurement)), (seat, SUM, Some(m)));
+    w.send("sentry Record", &[six.record(me, sentry, art, req, seat)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    let got = rs::History::read(&w.data(&art)).unwrap().first;
+    assert_eq!((got.seat, got.checksum, got.appraisal.map(|a| a.measurement)), (seat, SUM, Some(m)));
 
     // A lockfile attestation listing only the measurement counts it; its bounty goes to the requester.
     let aix = AttIx { program: LOCKFILE_ID, mint, base: w.program };
-    let lock = Lock { entries: vec![Entry { krate: "serde".into(), version: "1.0.215".into(), checksum: SUM }], ..Lock::default() };
+    let lock = Lock {
+        root: "my-program".into(),
+        entries: vec![Entry { krate: "serde".into(), version: "1.0.215".into(), checksum: SUM }],
+        ..Lock::default()
+    };
     let att = Keypair::new();
     let len = AttIx::account_len(&lock, 1);
     let mut alloc = vec![0u8; 4];
@@ -1627,7 +1630,7 @@ fn test_pki_a_seat_nobody_listed_serves_the_watchtower_by_its_measurement_and_is
     w.send("lockfile Post", &[aix.post(me, att.pubkey(), &lock.post_batches(900)[0])]).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.send("lockfile Seal", &[aix.seal(me, att.pubkey(), requester_token)]).unwrap_or_else(|(_, e)| panic!("{e}"));
     let before = w.balance(&requester_token);
-    w.send("lockfile Fill", &[aix.fill(att.pubkey(), sr, requester_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.send("lockfile Fill", &[aix.fill(att.pubkey(), sentry, req, seat, requester_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
     assert_eq!(w.balance(&requester_token), before + 1_000, "the reading's requester is paid its bounty");
     let d = w.data(&att.pubkey());
     let v = la::View::new(&d).unwrap();
@@ -1685,7 +1688,11 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
 
     // The attestation: the sentry's lists, its bounty paid to the reading's requester.
     let aix = AttIx { program: LOCKFILE_ID, mint, base: w.program };
-    let lock = Lock { entries: vec![Entry { krate: "serde".into(), version: "1.0.215".into(), checksum: SUM }], ..Lock::default() };
+    let lock = Lock {
+        root: "my-program".into(),
+        entries: vec![Entry { krate: "serde".into(), version: "1.0.215".into(), checksum: SUM }],
+        ..Lock::default()
+    };
     let att = Keypair::new();
     let len = AttIx::account_len(&lock, 1);
     let mut alloc = vec![0u8; 4];
@@ -1771,18 +1778,15 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
     let d = w.data(&req);
     assert_eq!((d[rq::STATE], &d[rq::SUBMITTER..rq::SUBMITTER + 32], &d[rq::REQUESTER..rq::REQUESTER + 32]), (rq::FULFILLED, &p[..], &k[..]));
 
-    // The sentry records it: the seat by its measurement, the prover listed; the seat's reading
-    // through that prover kept.
+    // The sentry records it: the seat by its measurement, the prover listed.
     w.send_as("sentry Track", &[six.track(k, sentry, "serde", "1.0.215")], &keeper).unwrap_or_else(|(_, e)| panic!("{e}"));
     let art = six.artifact(&sentry, "serde", "1.0.215");
-    w.send_as("sentry Record", &[six.record(k, sentry, art, req, seat, Some(p))], &keeper).unwrap_or_else(|(_, e)| panic!("{e}"));
-    let sr = lf::seat_reading(&SENTRY_ID, &art, &seat, &p);
-    let got = rs::SeatReading::from_bytes(&w.data(&sr)).unwrap();
-    assert_eq!((got.reading.submitter, got.requester), (p, k));
+    w.send_as("sentry Record", &[six.record(k, sentry, art, req, seat)], &keeper).unwrap_or_else(|(_, e)| panic!("{e}"));
+    assert_eq!(rs::History::read(&w.data(&art)).unwrap().first.submitter, p);
 
-    // The attestation counts it and pays the keeper, the request's requester, its bounty.
+    // The attestation counts it from the open request and pays the keeper, its requester, its bounty.
     let before = w.balance(&keeper_token);
-    w.send("lockfile Fill", &[aix.fill(att.pubkey(), sr, keeper_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
+    w.send("lockfile Fill", &[aix.fill(att.pubkey(), sentry, req, seat, keeper_token, 0)]).unwrap_or_else(|(_, e)| panic!("{e}"));
     assert_eq!(w.balance(&keeper_token), before + 1_000, "the keeper is paid its bounty");
     let v_data = w.data(&att.pubkey());
     assert_eq!(la::View::new(&v_data).unwrap().state(), la::COMPLETE);
@@ -1802,7 +1806,7 @@ fn test_pki_a_keeper_with_no_prover_names_a_listed_one_and_all_three_are_paid() 
     w.try_commit_as(&keeper, req2, &seat, &s2, td_key(), 2).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.release(req2, &seat, &s2).unwrap_or_else(|(_, e)| panic!("{e}"));
     w.open(req2);
-    let r = w.send_as("sentry Record (unlisted prover)", &[six.record(k, sentry, art, req2, seat, Some(k))], &keeper);
+    let r = w.send_as("sentry Record (unlisted prover)", &[six.record(k, sentry, art, req2, seat)], &keeper);
     assert_custom(r, rs::refuse::PROVER, "a reading proved by a key the sentry does not list");
     w.print();
 }

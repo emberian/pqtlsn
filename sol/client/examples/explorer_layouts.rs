@@ -13,7 +13,7 @@
 use pqtlsn_escrow as esc;
 use pqtlsn_lockfile_attestation as la;
 use pqtlsn_registry_sentry as sentry;
-use sentry::layout::{artifact as art, seat_reading as srd, sentry as snt};
+use sentry::layout::{artifact as art, sentry as snt};
 use std::fmt::Write;
 
 fn js(s: &str) -> String {
@@ -161,12 +161,11 @@ fn sentry_tables() -> Vec<(String, String)> {
         (
             "artifact".into(),
             table(
-                "artifact (crate, version)",
+                "artifact (crate, version): these fields, then CRATE_LEN + VERSION_LEN bytes of names at NAMES; a first yank adds a Reading (the first yanked) after the names, a first alarm the artifact_alarm record after that",
                 &art::MAGIC,
-                art::LEN,
+                art::NAMES,
                 vec![
                     ("SENTRY", art::SENTRY, 32, "32 (address)"),
-                    ("TEMPLATE", art::TEMPLATE, 32, "32"),
                     ("BUMP", art::BUMP, 1, "u8"),
                     ("CRATE_LEN", art::CRATE_LEN, 1, "u8"),
                     ("VERSION_LEN", art::VERSION_LEN, 1, "u8"),
@@ -176,31 +175,19 @@ fn sentry_tables() -> Vec<(String, String)> {
                     ("ALARM_COUNT", art::ALARM_COUNT, 4, "u32"),
                     ("FIRST", art::FIRST, r, reading_ty),
                     ("LATEST", art::LATEST, r, reading_ty),
-                    ("FIRST_YANKED", art::FIRST_YANKED, r, reading_ty),
-                    ("ALARM_A", art::ALARM_A, r, reading_ty),
-                    ("ALARM_B", art::ALARM_B, r, reading_ty),
-                    ("ALARM_SLOT", art::ALARM_SLOT, 8, "u64"),
-                    ("ALARM_BY", art::ALARM_BY, 32, "32 (address)"),
-                    ("CRATE", art::CRATE, art::MAX_CRATE, "CRATE_LEN bytes"),
-                    ("VERSION", art::VERSION, art::MAX_VERSION, "VERSION_LEN bytes"),
                 ],
             ),
         ),
         (
-            "seat_reading".into(),
-            table(
-                "a seat's first reading of an artifact",
-                &srd::MAGIC,
-                srd::LEN,
+            "artifact_alarm".into(),
+            record(
+                "an artifact's first alarm, at NAMES + CRATE_LEN + VERSION_LEN + YANK_LEN",
+                art::ALARM_LEN,
                 vec![
-                    ("SENTRY", srd::SENTRY, 32, "32 (address)"),
-                    ("ARTIFACT", srd::ARTIFACT, 32, "32 (address)"),
-                    ("KEY", srd::KEY, 32, "32"),
-                    ("BUMP", srd::BUMP, 1, "u8"),
-                    ("SLOT", srd::SLOT, 8, "u64"),
-                    ("REQUESTER", srd::REQUESTER, 32, "32 (address)"),
-                    ("PAYER", srd::PAYER, 32, "32 (address: paid its rent, may close it)"),
-                    ("READING", srd::READING, r, reading_ty),
+                    ("ALARM_A", 0, r, "Reading (the stored one)"),
+                    ("ALARM_B", r, r, "Reading"),
+                    ("ALARM_SLOT", 2 * r, 8, "u64"),
+                    ("ALARM_BY", 2 * r + 8, 32, "32 (address)"),
                 ],
             ),
         ),
@@ -208,11 +195,14 @@ fn sentry_tables() -> Vec<(String, String)> {
         (
             "consts".into(),
             format!(
-                "{{\"ALARM_CHANGED\":{},\"ALARM_REPUBLISHED\":{},\"SOURCE_CRATES_IO\":{},\"SOURCE_OSV\":{}}}",
+                "{{\"ALARM_CHANGED\":{},\"ALARM_REPUBLISHED\":{},\"SOURCE_CRATES_IO\":{},\"SOURCE_OSV\":{},\"NAMES\":{},\"YANK_LEN\":{},\"ALARM_LEN\":{}}}",
                 sentry::ALARM_CHANGED,
                 sentry::ALARM_REPUBLISHED,
                 sentry::SOURCE_CRATES_IO,
-                sentry::SOURCE_OSV
+                sentry::SOURCE_OSV,
+                art::NAMES,
+                art::YANK_LEN,
+                art::ALARM_LEN
             ),
         ),
     ]
@@ -221,7 +211,6 @@ fn sentry_tables() -> Vec<(String, String)> {
 fn lockfile_tables() -> Vec<(String, String)> {
     use la::layout as L;
     use L::{entry as E, flag as F};
-    let srl = srd::LEN;
     vec![
         (
             "attestation".into(),
@@ -237,7 +226,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("AUTHORITY", L::AUTHORITY, 32, "32 (address)"),
                     ("DIGEST", L::DIGEST, 32, "32"),
                     ("LOCKFILE_SHA256", L::LOCKFILE_SHA256, 32, "32"),
-                    ("FAIL_ADDRESS", L::FAIL_ADDRESS, 32, "32 (address)"),
+                    ("FAIL_REQUESTER", L::FAIL_REQUESTER, 32, "32 (address: the failing reading's requester; zero for a reused one)"),
                     ("SEATS", L::SEATS, 32 * L::MAX_LISTED, "32 x N_SEATS (addresses)"),
                     ("MEASUREMENTS", L::MEASUREMENTS, 32 * L::MAX_LISTED, "32 x N_MEASUREMENTS"),
                     ("PROVERS", L::PROVERS, 32 * L::MAX_LISTED, "32 x N_PROVERS (addresses)"),
@@ -266,7 +255,7 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("CREATED_SLOT", L::CREATED_SLOT, 8, "u64"),
                     ("DEPLOY_SLOT", L::DEPLOY_SLOT, 8, "u64"),
                     ("DONE_SLOT", L::DONE_SLOT, 8, "u64"),
-                    ("FAIL_READING", L::FAIL_READING, srl, "a seat reading (the sentry's seat_reading table)"),
+                    ("FAIL_READING", L::FAIL_READING, sentry::Reading::LEN, "Reading (the sentry's reading table)"),
                     ("OSV_SENTRY", L::OSV_SENTRY, 32, "32 (address)"),
                     ("FLAG_BOUNTY", L::FLAG_BOUNTY, 8, "u64"),
                     ("WATCH_POOL", L::WATCH_POOL, 8, "u64"),
@@ -275,6 +264,8 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("FLAG_PAID", L::FLAG_PAID, 8, "u64"),
                     ("N_FLAGS", L::N_FLAGS, 4, "u32"),
                     ("N_CONFIRMED", L::N_CONFIRMED, 4, "u32"),
+                    ("ROOT_LEN", L::ROOT_LEN, 1, "u8"),
+                    ("ROOT", L::ROOT, L::MAX_ROOT, "ROOT_LEN bytes (the program's package, whose closure the entries are)"),
                 ],
             ),
         ),
@@ -290,15 +281,17 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("CRATE_LEN", E::CRATE_LEN, 1, "u8"),
                     ("VERSION_LEN", E::VERSION_LEN, 1, "u8"),
                     ("NAME", E::NAME, 4, "u32 (offset in the names, after the entries)"),
+                    ("ADVISORY_DATE", E::ADVISORY_DATE, 8, "u64 (the Date of the latest OSV batch reading of it; 0: none)"),
+                    ("ADVISORY", E::ADVISORY, 1, "u8 (0 unread, 1 none listed, 2 listed)"),
                 ],
             ),
         ),
         (
             "flag".into(),
             table(
-                "lockfile flag (a yank or an advisory)",
+                "lockfile flag (a yank or an advisory), EVIDENCE + QUORUM x EV_LEN bytes",
                 &F::MAGIC,
-                F::LEN,
+                F::len(1),
                 vec![
                     ("ATTESTATION", F::ATTESTATION, 32, "32 (address)"),
                     ("INDEX", F::INDEX, 2, "u16"),
@@ -316,7 +309,12 @@ fn lockfile_tables() -> Vec<(String, String)> {
                     ("ID", F::ID, sentry::MAX_ADVISORY_ID, "ID_LEN bytes"),
                     ("LATEST_REQUEST", F::LATEST_REQUEST, 32, "32 (address)"),
                     ("LATEST_SEAT", F::LATEST_SEAT, 32, "32 (address)"),
-                    ("EVIDENCE", F::EVIDENCE, L::MAX_QUORUM * F::EV_LEN, "N_COUNTED x evidence, in the order counted"),
+                    (
+                        "EVIDENCE",
+                        F::EVIDENCE,
+                        F::EV_LEN,
+                        "QUORUM x evidence (the account's length says the quorum), N_COUNTED set, in the order counted",
+                    ),
                 ],
             ),
         ),
@@ -353,6 +351,10 @@ fn lockfile_tables() -> Vec<(String, String)> {
                 ("ADVISORY", u64::from(la::ADVISORY)),
                 ("PENDING", u64::from(la::PENDING)),
                 ("CONFIRMED", u64::from(la::CONFIRMED)),
+                ("ADV_UNREAD", u64::from(la::ADV_UNREAD)),
+                ("ADV_NONE", u64::from(la::ADV_NONE)),
+                ("ADV_LISTED", u64::from(la::ADV_LISTED)),
+                ("EV_LEN", F::EV_LEN as u64),
             ]),
         ),
     ]

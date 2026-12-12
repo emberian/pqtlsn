@@ -1,10 +1,9 @@
 //! The client side of the lockfile attestation (`sol/lockfile`, `docs/LOCKFILE_ATTESTATION.md`):
-//! reading a `Cargo.lock`, the instruction builders, the addresses.
+//! a program's dependency closure from its `Cargo.lock` ([`crate::closure`]), the instruction
+//! builders, the addresses.
 
 use pqtlsn_crypto::keccak::Keccak256;
-use pqtlsn_crypto::parse_hex_array;
 use pqtlsn_lockfile_attestation as la;
-use pqtlsn_registry_sentry::layout::seat_reading as SR;
 use pqtlsn_sol_seat::chain::base58;
 use pqtlsn_sol_seat::soltx::{AccountMeta, Address, Instruction};
 
@@ -19,67 +18,57 @@ pub struct Entry {
     pub checksum: [u8; 32],
 }
 
-/// A `Cargo.lock`, split as the attestation takes it.
+/// A `Cargo.lock`, split as the attestation takes it: the dependency closure of its root package.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lock {
-    /// crates.io packages with a checksum, sorted by (crate, version) bytes: what is attested.
+    /// The root package (the program's), whose closure this is.
+    pub root: String,
+    /// crates.io packages the root reaches, with a checksum, sorted by (crate, version) bytes: what
+    /// is attested.
     pub entries: Vec<Entry>,
-    /// Packages from anywhere else (git, other registries): `(name, version, source)`. Never attested.
+    /// Packages the root reaches from anywhere else (git, other registries): `(name, version,
+    /// source)`. Never attested.
     pub others: Vec<(String, String, String)>,
-    /// Packages with no source: the workspace's own (path) crates, which a verified build covers.
+    /// Path packages the root reaches (its own workspace's), which a verified build covers.
     pub paths: Vec<String>,
+    /// Reached path packages whose `Cargo.toml` was not found: their dev-dependencies are in the
+    /// closure.
+    pub unread: Vec<String>,
+    /// crates.io entries in the whole lockfile.
+    pub lockfile_entries: usize,
     /// SHA-256 of the file's bytes.
     pub sha256: [u8; 32],
 }
 
-/// A `key = "value"` line's value.
-fn value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim();
-    rest.strip_prefix('"')?.strip_suffix('"')
+/// The closure of `root` in the lockfile at `path` ([`crate::closure::closure`]), its workspace
+/// members' manifests read from the lockfile's directory (where `Cargo.lock` sits: the workspace
+/// root). The lockfile alone gives the closure when no member the root reaches lists a
+/// dev-dependency only it pulls in; the manifests tell the rest.
+pub fn read(path: &std::path::Path, root: &str) -> Result<Lock, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let manifests = crate::closure::manifests_under(dir)?;
+    of_text(&text, root, &manifests)
 }
 
-/// Read a `Cargo.lock` (versions 1 to 4: `[[package]]` tables of `name`, `version`, `source`,
-/// `checksum`; version 1's `[metadata]` checksums are not read, so its crates.io packages are refused).
-pub fn parse(text: &str) -> Result<Lock, String> {
-    let mut lock = Lock { sha256: pqtlsn_crypto::sha2::sha256(text.as_bytes()), ..Lock::default() };
-    let mut pkgs: Vec<[Option<String>; 4]> = Vec::new();
-    let mut in_pkg = false;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_pkg = line == "[[package]]";
-            if in_pkg {
-                pkgs.push(Default::default());
-            }
-            continue;
-        }
-        let Some(p) = pkgs.last_mut().filter(|_| in_pkg) else { continue };
-        for (k, key) in ["name", "version", "source", "checksum"].iter().enumerate() {
-            if let Some(v) = value(line, key) {
-                p[k] = Some(v.to_string());
-            }
-        }
-    }
-    for [name, version, source, checksum] in pkgs {
-        let (name, version) = (name.ok_or("a [[package]] with no name")?, version.ok_or("a [[package]] with no version")?);
-        match source {
-            None => lock.paths.push(name),
-            Some(s) if CRATES_IO_SOURCES.contains(&s.as_str()) => {
-                let sum =
-                    checksum.as_deref().and_then(parse_hex_array::<32>).ok_or(format!("{name} {version}: no crates.io checksum (Cargo.lock v1?)"))?;
-                if !pqtlsn_registry_sentry::valid_crate(name.as_bytes()) || !pqtlsn_registry_sentry::valid_version(version.as_bytes()) {
-                    return Err(format!("{name} {version}: not a name and version the sentry reads"));
-                }
-                lock.entries.push(Entry { krate: name, version, checksum: sum });
-            }
-            Some(s) => lock.others.push((name, version, s)),
-        }
-    }
-    lock.entries.sort_by(|a, b| (a.krate.as_bytes(), a.version.as_bytes()).cmp(&(b.krate.as_bytes(), b.version.as_bytes())));
-    lock.entries.dedup();
-    if lock.entries.len() > la::layout::MAX_ENTRIES {
-        return Err(format!("{} crates.io entries, at most {}", lock.entries.len(), la::layout::MAX_ENTRIES));
-    }
-    Ok(lock)
+/// The closure of `root` in lockfile `text` under `manifests` (package name -> `Cargo.toml`).
+pub fn of_text(text: &str, root: &str, manifests: &std::collections::HashMap<String, String>) -> Result<Lock, String> {
+    let c = crate::closure::closure(text, root, manifests)?;
+    Ok(Lock {
+        root: root.to_string(),
+        entries: c.entries,
+        others: c.others,
+        paths: c.paths,
+        unread: c.unread,
+        lockfile_entries: c.lockfile_entries,
+        sha256: pqtlsn_crypto::sha2::sha256(text.as_bytes()),
+    })
+}
+
+/// The lockfile's path packages, for `--package`'s default and its error.
+pub fn path_packages(path: &std::path::Path) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(crate::closure::path_packages(&text))
 }
 
 impl Lock {
@@ -105,6 +94,36 @@ impl Lock {
         }
         out
     }
+}
+
+/// Why attestation `att` (its bytes) is not of `lock`, the closure a reader computed for the
+/// package the attestation names (`None`: it is): its entries digest, and dependencies the closure
+/// takes from outside crates.io unless `allow_others`.
+#[must_use]
+pub fn closure_objection(att: &[u8], lock: &Lock, allow_others: bool) -> Option<String> {
+    let v = la::View::new(att)?;
+    if v.root() != lock.root.as_bytes() {
+        return Some(format!("it attests the closure of {}, not of {}", String::from_utf8_lossy(v.root()), lock.root));
+    }
+    if v.a32(la::layout::DIGEST) != lock.digest() {
+        return Some(if lock.unread.is_empty() {
+            format!("its entries digest differs from the closure of {} in this lockfile", lock.root)
+        } else {
+            format!(
+                "its entries digest differs from the closure of {} in this lockfile, read without the Cargo.toml of {} (their dev-dependencies counted): run in the program's workspace",
+                lock.root,
+                lock.unread.join(", ")
+            )
+        });
+    }
+    if !lock.others.is_empty() && !allow_others {
+        let names: Vec<String> = lock.others.iter().map(|(n, v, s)| format!("{n} {v} ({s})")).collect();
+        return Some(format!(
+            "the closure has dependencies from outside crates.io, which no attestation covers (--allow-others): {}",
+            names.join("; ")
+        ));
+    }
+    None
 }
 
 /// What a keeper pays out for one reading an attestation under `lists` counts, the least bounty
@@ -153,7 +172,7 @@ pub struct Watch {
     pub osv_sentry: Option<Address>,
 }
 
-use crate::{r, w};
+use crate::{r, rs, w};
 
 /// The instruction builders of one deployment of the attestation program, its escrows of the
 /// deployment's DREGG mint, reading seats of the base program `base`.
@@ -201,6 +220,11 @@ impl AttIx {
         d.extend(t.watch.pool.to_le_bytes());
         d.extend(t.watch.slots.to_le_bytes());
         d.extend(t.watch.osv_sentry.unwrap_or([0; 32]));
+        if lock.root.is_empty() || lock.root.len() > la::layout::MAX_ROOT {
+            return Err(format!("the root package {:?}: 1 to {} bytes", lock.root, la::layout::MAX_ROOT));
+        }
+        d.push(lock.root.len() as u8);
+        d.extend(lock.root.as_bytes());
         let mut accounts = vec![
             AccountMeta::writable_signer(payer),
             AccountMeta::writable_signer(att),
@@ -227,9 +251,34 @@ impl AttIx {
         self.ix(vec![AccountMeta::readonly_signer(payer), w(att)], [&[1u8][..], batch].concat())
     }
 
-    pub fn fill(&self, att: Address, seat_reading: Address, requester_token: Address, index: u16) -> Instruction {
-        let accounts = vec![w(att), r(seat_reading), w(self.escrow(&att)), w(requester_token), r(self.mint), r(crate::TOKEN_2022)];
+    /// `Fill {index}` with the open crates.io reading `request` (served by `seat`) under `sentry`
+    /// (the attestation's), paying `requester_token` while OPEN.
+    pub fn fill(&self, att: Address, sentry: Address, request: Address, seat: Address, requester_token: Address, index: u16) -> Instruction {
+        let accounts = vec![
+            w(att),
+            r(sentry),
+            r(request),
+            r(crate::attest::attestation_address(&self.base, &seat)),
+            w(self.escrow(&att)),
+            w(requester_token),
+            r(self.mint),
+            r(crate::TOKEN_2022),
+        ];
         self.ix(accounts, [&[2u8][..], &index.to_le_bytes()].concat())
+    }
+
+    /// `Reuse {index, which}`: while POSTING, count the first (`latest` false) or latest reading of
+    /// `artifact`, unpaid.
+    pub fn reuse(&self, att: Address, artifact: Address, index: u16, latest: bool) -> Instruction {
+        self.ix(vec![w(att), r(artifact)], [&[8u8][..], &index.to_le_bytes(), &[u8::from(latest)]].concat())
+    }
+
+    /// `Sweep {first, n}` with the OSV batch reading `request` (served by `seat`) of entries
+    /// `first .. first + n` under `osv_sentry`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep(&self, caller: Address, att: Address, osv_sentry: Address, request: Address, seat: Address, first: u16, n: u16) -> Instruction {
+        let accounts = vec![rs(caller), w(att), r(osv_sentry), r(request), r(crate::attest::attestation_address(&self.base, &seat))];
+        self.ix(accounts, [&[7u8][..], &first.to_le_bytes(), &n.to_le_bytes()].concat())
     }
 
     pub fn seal(&self, payer: Address, att: Address, payer_token: Address) -> Instruction {
@@ -253,9 +302,10 @@ impl AttIx {
     }
 
     /// `Flag {index, kind}` with the reading `request` (served by `seat`) under `source_sentry`
-    /// (the attestation's sentry for a yank, its OSV sentry for an advisory), `payer` paying a new
-    /// flag's rent. A flag's confirmation while the pool pays needs `requester_tokens`, one per
-    /// counted seat in the order counted ([`flag_payees`]); otherwise they are not read.
+    /// (the attestation's sentry for a yank, its OSV sentry for an advisory, whose batch covers the
+    /// entries `batch` = (first, n)), `payer` paying a new flag's rent. A flag's confirmation while
+    /// the pool pays needs `requester_tokens`, one per counted seat in the order counted
+    /// ([`flag_payees`]); otherwise they are not read.
     #[allow(clippy::too_many_arguments)]
     pub fn flag(
         &self,
@@ -266,6 +316,7 @@ impl AttIx {
         source_sentry: Address,
         request: Address,
         seat: Address,
+        batch: Option<(u16, u16)>,
         requester_tokens: &[Address],
     ) -> Instruction {
         let mut accounts = vec![
@@ -281,7 +332,12 @@ impl AttIx {
             r(crate::SYSTEM),
         ];
         accounts.extend(requester_tokens.iter().map(|&t| w(t)));
-        self.ix(accounts, [&[6u8][..], &index.to_le_bytes(), &[kind]].concat())
+        let mut d = [&[6u8][..], &index.to_le_bytes(), &[kind]].concat();
+        if let Some((first, n)) = batch {
+            d.extend(first.to_le_bytes());
+            d.extend(n.to_le_bytes());
+        }
+        self.ix(accounts, d)
     }
 }
 
@@ -324,28 +380,6 @@ pub fn kind_name(k: u8) -> &'static str {
 pub fn artifact(sentry_program: &Address, sentry: &Address, krate: &str, version: &str) -> Address {
     let key = pqtlsn_registry_sentry::artifact_key(&Keccak256, krate.as_bytes(), version.as_bytes());
     crate::pda(&[pqtlsn_registry_sentry::layout::artifact::SEED, sentry.as_ref(), &key], sentry_program)
-}
-
-/// A seat's first reading of an artifact through the prover `submitter` (the request's submitter).
-pub fn seat_reading(sentry_program: &Address, artifact: &Address, seat: &Address, submitter: &Address) -> Address {
-    crate::pda(&[SR::SEED, artifact.as_ref(), seat.as_ref(), submitter.as_ref()], sentry_program)
-}
-
-/// Every seat reading of `sentry` (of the sentry program `sentry_program`): `(address, reading)`.
-pub fn seat_readings(
-    chain: &crate::net::Chain,
-    sentry_program: &Address,
-    sentry: &Address,
-) -> crate::profile::Res<Vec<(Address, pqtlsn_registry_sentry::SeatReading)>> {
-    let filters = serde_json::json!([
-        {"memcmp": {"offset": 0, "bytes": base58(&SR::MAGIC)}},
-        {"memcmp": {"offset": SR::SENTRY, "bytes": base58(sentry)}},
-    ]);
-    Ok(chain
-        .program_accounts(sentry_program, filters)?
-        .into_iter()
-        .filter_map(|(a, d)| Some((a, pqtlsn_registry_sentry::SeatReading::from_bytes(&d)?)))
-        .collect())
 }
 
 /// The attestations of `program` (the attestation program), of `subject` if given:
@@ -404,12 +438,19 @@ version = "0.2.0"
 source = "git+https://github.com/someone/forked?rev=abc#abcdef"
 "#;
 
+    /// The attested entries are the root's closure: anyhow and the git package are in the lockfile
+    /// but not reached; a root that reaches them takes them.
     #[test]
-    fn a_lockfile_splits_into_crates_io_entries_paths_and_others() {
-        let l = parse(LOCK).unwrap();
+    fn a_lock_is_its_roots_closure() {
+        let none = std::collections::HashMap::new();
+        let l = of_text(LOCK, "my-program", &none).unwrap();
         let names: Vec<_> = l.entries.iter().map(|e| (e.krate.as_str(), e.version.as_str())).collect();
-        assert_eq!(names, [("anyhow", "1.0.93"), ("serde", "1.0.215")], "sorted");
-        assert_eq!(l.paths, ["my-program"]);
+        assert_eq!(names, [("serde", "1.0.215")]);
+        assert_eq!((l.root.as_str(), l.paths.as_slice(), l.others.len(), l.lockfile_entries), ("my-program", &["my-program".to_string()][..], 0, 2));
+        assert_eq!(l.unread, ["my-program"], "no manifest given: its dev-dependencies could not be told apart");
+        let wide = LOCK.replace(" \"serde\",\n]", " \"anyhow\",\n \"forked\",\n \"serde\",\n]");
+        let l = of_text(&wide, "my-program", &none).unwrap();
+        assert_eq!(l.entries.iter().map(|e| e.krate.as_str()).collect::<Vec<_>>(), ["anyhow", "serde"], "sorted");
         assert_eq!(l.others, [("forked".to_string(), "0.2.0".to_string(), "git+https://github.com/someone/forked?rev=abc#abcdef".to_string())]);
         assert_eq!(l.heap_len(), "anyhow1.0.93serde1.0.215".len());
         let batches = l.post_batches(60);
@@ -433,6 +474,6 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     #[test]
     fn a_crates_io_package_without_a_checksum_is_refused() {
         let v1 = LOCK.replace("checksum = \"6513c1ad0b11a9376da888e3e0baa0077f1aed55c17f50e7b2397136129fb88f\"\n", "");
-        assert!(parse(&v1).unwrap_err().contains("serde 1.0.215"));
+        assert!(of_text(&v1, "my-program", &std::collections::HashMap::new()).unwrap_err().contains("serde"));
     }
 }

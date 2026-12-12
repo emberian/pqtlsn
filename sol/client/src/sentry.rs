@@ -4,7 +4,7 @@
 
 use crate::attest::attestation_address;
 use crate::ctx::Ctx;
-use crate::lockfile::{artifact, seat_reading};
+use crate::lockfile::artifact;
 use crate::profile::Res;
 use crate::{r, rs, w, ws, SYSTEM};
 use pqtlsn_registry_sentry::layout::sentry as S;
@@ -135,37 +135,27 @@ impl SentryIx {
     }
 
     /// `Record` the reading `request`, served by `seat`, into `artifact` (the seat's attestation
-    /// record read beside it); with `keep`, the request's submitter, the seat's reading through
-    /// that prover is kept too (created the first time, `caller` paying), which is what a lockfile
-    /// attestation counts.
+    /// record read beside it); `caller` pays the artifact's growth by a first yank or alarm.
     #[must_use]
-    pub fn record(&self, caller: Address, sentry: Address, artifact: Address, request: Address, seat: Address, keep: Option<Address>) -> Instruction {
-        let mut accounts = vec![rs(caller), r(sentry), w(artifact), r(request), r(attestation_address(&self.base, &seat))];
-        if let Some(prover) = keep {
-            accounts.extend([ws(caller), w(seat_reading(&self.program, &artifact, &seat, &prover)), r(SYSTEM)]);
-        }
-        self.ix(accounts, vec![3u8])
+    pub fn record(&self, caller: Address, sentry: Address, artifact: Address, request: Address, seat: Address) -> Instruction {
+        self.ix(vec![ws(caller), r(sentry), w(artifact), r(request), r(attestation_address(&self.base, &seat)), r(SYSTEM)], vec![3u8])
     }
 
-    /// `Contradict` with two readings of `artifact`, each `(request, its seat)`.
+    /// `Contradict` with two readings of `artifact`, each `(request, its seat)`; `caller` pays the
+    /// artifact's growth by a first alarm.
     #[must_use]
     pub fn contradict(&self, caller: Address, sentry: Address, artifact: Address, a: (Address, Address), b: (Address, Address)) -> Instruction {
         let accounts = vec![
-            rs(caller),
+            ws(caller),
             r(sentry),
             w(artifact),
             r(a.0),
             r(b.0),
             r(attestation_address(&self.base, &a.1)),
             r(attestation_address(&self.base, &b.1)),
+            r(SYSTEM),
         ];
         self.ix(accounts, vec![4u8])
-    }
-
-    /// `CloseReading`: `payer` takes back the rent of the seat reading it paid for.
-    #[must_use]
-    pub fn close_reading(&self, payer: Address, seat_reading: Address) -> Instruction {
-        self.ix(vec![ws(payer), w(seat_reading)], vec![5u8])
     }
 }
 

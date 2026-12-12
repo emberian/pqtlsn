@@ -9,7 +9,7 @@ use pinocchio::{
     AccountView, Address, ProgramResult,
 };
 use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
-use pqtlsn_registry_sentry::{layout::sentry as S, SeatReading};
+use pqtlsn_registry_sentry::{layout::artifact as A, layout::sentry as S};
 use pqtlsn_sol_program::chain::SolKeccak;
 use pqtlsn_sol_token as dregg;
 use pqtlsn_sol_wire::account;
@@ -39,6 +39,8 @@ pub fn process(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         4 => reclaim(id, a, d),
         5 => close(id, a, d),
         6 => flag(id, a, d),
+        7 => sweep(id, a, d),
+        8 => reuse(id, a, d),
         _ => Err(no(refuse::TERMS)),
     }
 }
@@ -175,24 +177,149 @@ fn post(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
 }
 
 fn fill(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
-    let [att, seat_reading, escrow, requester_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let [att, sentry, request, record, escrow, requester_token, mint, token] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
     attestation_ok(id, att)?;
     let mut c = crate::Cur(d);
     let index = usize::from(c.u16().map_err(no)?);
     c.end().map_err(no)?;
-    // The seat reading: written by the attestation's sentry program, so its fields are the sentry's.
-    let sentry_program = Address::new_from_array(a32(att, L::SENTRY_PROGRAM)?);
-    if !seat_reading.owned_by(&sentry_program) {
-        return Err(no(refuse::SENTRY));
-    }
-    let sr = SeatReading::from_bytes(&seat_reading.try_borrow()?).ok_or(no(refuse::SENTRY))?;
+    let (krate, version) = entry_names(att, index)?;
+    let (ids, nk) = sentry_keys(att, sentry, pqtlsn_registry_sentry::SOURCE_CRATES_IO)?;
+    request_ok(request)?;
+    let (r, requester) = {
+        let a = att.try_borrow()?;
+        let c = sentry.try_borrow()?;
+        let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN]).min(S::MAX_NAME)];
+        let template =
+            pqtlsn_registry_sentry::template_digest(&SolKeccak, pqtlsn_registry_sentry::SOURCE_CRATES_IO, host, krate.as_slice(), version.as_slice())
+                .ok_or(no(refuse::EVIDENCE))?;
+        let terms = pqtlsn_registry_sentry::Terms {
+            source: pqtlsn_registry_sentry::SOURCE_CRATES_IO,
+            server_ids: &ids[..nk],
+            accept: View(&a).accept(),
+            root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
+            template,
+            krate: krate.as_slice(),
+            version: version.as_slice(),
+        };
+        let max_age = u64::from(u32::from_le_bytes(c[S::MAX_AGE..S::MAX_AGE + 4].try_into().map_err(|_| no(refuse::SENTRY))?));
+        let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
+        let rd = request.try_borrow()?;
+        let rec = seat_record(&rd, record)?;
+        let r = pqtlsn_registry_sentry::reading_of(&rd, *request.address().as_array(), &terms, rec.as_deref(), now, Some(max_age))
+            .map_err(|c| no(fill_refusal(c)))?;
+        let requester: [u8; 32] = rd[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
+        (r, requester)
+    };
     let bump = escrow_check(id, att, escrow)?;
-    let f = crate::fill(&SolKeccak, &mut att.try_borrow_mut()?, index, &sr, seat_reading.address().as_array(), slot()?).map_err(no)?;
+    let f = crate::fill(&mut att.try_borrow_mut()?, index, &r, Some(&requester), slot()?).map_err(no)?;
     if f.pay > 0 {
-        dregg::token_account(requester_token, Some(&sr.requester)).map_err(|_| no(refuse::TOKEN))?;
+        dregg::token_account(requester_token, Some(&requester)).map_err(|_| no(refuse::TOKEN))?;
         pay_out(att, escrow, mint, requester_token, token, bump, f.pay)?;
     }
     Ok(())
+}
+
+/// The code `Fill` refuses with for the sentry's refusal `c`: the attestation's own for a seat or
+/// prover its lists do not accept, else [`refuse::EVIDENCE`] (the sentry's code is in the log).
+fn fill_refusal(c: u32) -> u32 {
+    use pqtlsn_registry_sentry::refuse as rs;
+    match c {
+        rs::SEAT => refuse::SEAT,
+        rs::MEASUREMENT => refuse::MEASUREMENT,
+        rs::FLOOR => refuse::FLOOR,
+        rs::PROVER => refuse::PROVER,
+        _ => refuse::EVIDENCE,
+    }
+}
+
+/// `Reuse`: count the first or latest reading of the attestation's sentry's artifact of the entry,
+/// while POSTING, unpaid.
+fn reuse(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [att, artifact] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    attestation_ok(id, att)?;
+    let mut c = crate::Cur(d);
+    let index = usize::from(c.u16().map_err(no)?);
+    let which = c.u8().map_err(no)?;
+    c.end().map_err(no)?;
+    let sentry_program = Address::new_from_array(a32(att, L::SENTRY_PROGRAM)?);
+    if !artifact.owned_by(&sentry_program) {
+        return Err(no(refuse::SENTRY));
+    }
+    let r = {
+        let o = artifact.try_borrow()?;
+        let a = att.try_borrow()?;
+        let v = View(&a);
+        let e = v.entry(index).ok_or(no(refuse::INDEX))?;
+        if o.len() < A::NAMES || o[..8] != A::MAGIC || o[A::SENTRY..A::SENTRY + 32] != v.a32(L::SENTRY) {
+            return Err(no(refuse::SENTRY));
+        }
+        if pqtlsn_registry_sentry::artifact_names(&o) != Some((e.krate, e.version)) {
+            return Err(no(refuse::SUBJECT));
+        }
+        let h = pqtlsn_registry_sentry::History::read(&o).ok_or(no(refuse::SENTRY))?;
+        match which {
+            0 if h.count > 0 => h.first,
+            1 if h.count > 0 => h.latest,
+            _ => return Err(no(refuse::SUBJECT)),
+        }
+    };
+    crate::fill(&mut att.try_borrow_mut()?, index, &r, None, slot()?).map_err(no)?;
+    Ok(())
+}
+
+/// Entry `index`'s crate and version, copied out of the attestation.
+fn entry_names(att: &AccountView, index: usize) -> Result<(Name, Name), ProgramError> {
+    let a = att.try_borrow()?;
+    let e = View(&a).entry(index).ok_or(no(refuse::INDEX))?;
+    Ok((Name::of(e.krate)?, Name::of(e.version)?))
+}
+
+/// A crate or version name, at most 64 bytes, copied.
+struct Name([u8; 64], usize);
+
+impl Name {
+    fn of(b: &[u8]) -> Result<Self, ProgramError> {
+        let mut n = [0u8; 64];
+        n.get_mut(..b.len()).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(b);
+        Ok(Self(n, b.len()))
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.0[..self.1]
+    }
+}
+
+/// The server ids `sentry` pins, if it is the attestation's sentry of `source` (its crates.io
+/// sentry, or its OSV sentry), an account of the attestation's sentry program.
+fn sentry_keys(att: &AccountView, sentry: &AccountView, source: u8) -> Result<([[u8; 32]; S::MAX_KEYS], usize), ProgramError> {
+    let want = a32(att, if source == pqtlsn_registry_sentry::SOURCE_OSV { L::OSV_SENTRY } else { L::SENTRY })?;
+    if want == [0; 32] {
+        return Err(no(refuse::KIND));
+    }
+    let sentry_program = Address::new_from_array(a32(att, L::SENTRY_PROGRAM)?);
+    if sentry.address().as_array() != &want || !sentry.owned_by(&sentry_program) || sentry.data_len() != S::LEN {
+        return Err(no(refuse::SENTRY));
+    }
+    let c = sentry.try_borrow()?;
+    if c[..8] != S::MAGIC || c[S::SOURCE] != source {
+        return Err(no(refuse::SENTRY));
+    }
+    let mut ids = [[0u8; 32]; S::MAX_KEYS];
+    let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
+    for (k, id) in ids.iter_mut().enumerate().take(nk) {
+        id.copy_from_slice(&c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)]);
+    }
+    Ok((ids, nk))
+}
+
+/// The base program's attestation account of the seat of request `r`, if it exists: `record` must
+/// be at `["attest", seat]` of the base program (existing or not), so that none is left out.
+fn seat_record<'a>(r: &[u8], record: &'a AccountView) -> Result<Option<pinocchio::account::Ref<'a, [u8]>>, ProgramError> {
+    let sol = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
+    let seat = r.get(account::request::SEAT..account::request::SEAT + 32).ok_or(no(refuse::EVIDENCE))?;
+    if record.address() != &Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &sol).0 {
+        return Err(no(refuse::ACCOUNT));
+    }
+    Ok(if record.owned_by(&sol) { Some(record.try_borrow()?) } else { None })
 }
 
 fn seal(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -283,50 +410,109 @@ fn request_ok(request: &AccountView) -> ProgramResult {
     Ok(())
 }
 
-/// The evidence `request` offers for (`kind`, crate, version) under the source sentry's keys and
-/// the attestation's seats, measurements and provers, the template recomputed here; `record` is
-/// the base program's attestation account of the request's seat, existing or not.
+/// A slice descriptor as `sol_keccak256` reads them.
+#[repr(C)]
+struct Slice {
+    ptr: *const u8,
+    len: u64,
+}
+
+/// The SBF heap region (the runtime maps 32 KiB of it for every program; this one allocates
+/// nothing, so nothing else uses it): room for the piece list of an OSV batch's template, which no
+/// stack frame holds.
+const HEAP: usize = pinocchio::entrypoint::HEAP_START_ADDRESS as usize;
+const HEAP_SLICES: usize = 32 * 1024 / core::mem::size_of::<Slice>();
+
+/// The template digest of an OSV batch reading of entries `first .. first + n` of the attestation at
+/// `host` (`pqtlsn_registry_sentry::osv_batch_template`), hashed in one `sol_keccak256` over a piece
+/// list kept in the heap region. `None` for a batch the sentry crate refuses or one of more pieces
+/// than the region holds.
 #[inline(never)]
-fn evidence(
+fn batch_template(v: &View<'_>, first: usize, n: usize, host: &[u8]) -> Option<[u8; 32]> {
+    let names = v.names(first, n)?;
+    let (mut head, mut len) = ([0u8; pqtlsn_registry_sentry::MAX_BATCH_HEAD], [0u8; 4]);
+    let base = HEAP as *mut Slice;
+    let (mut k, mut over) = (0usize, false);
+    pqtlsn_registry_sentry::osv_batch_template(host, names, &mut head, &mut len, |p| {
+        if k < HEAP_SLICES {
+            // SAFETY: `base + k` is inside the heap region (k < HEAP_SLICES), which this program
+            // never allocates from; `Slice` is plain data, and `p` outlives the hash below (it
+            // borrows the attestation, `head`, `len` or a static).
+            unsafe { base.add(k).write(Slice { ptr: p.as_ptr(), len: p.len() as u64 }) };
+            k += 1;
+        } else {
+            over = true;
+        }
+    })?;
+    if over {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    // SAFETY: `base[..k]` are valid slice descriptors for the duration of the call; `out` is 32 bytes.
+    unsafe { pinocchio::syscalls::sol_keccak256(base as *const u8, k as u64, out.as_mut_ptr()) };
+    Some(out)
+}
+
+/// The OSV batch reading `request` of entries `first .. first + n` under the attestation's OSV
+/// sentry's keys and its lists (`record` the seat's attestation account): the reading, and `f`'s
+/// answer over the request's bytes (each entry's first advisory id).
+#[inline(never)]
+fn batch<T>(
     att: &AccountView,
     source: &AccountView,
     request: &AccountView,
     record: &AccountView,
-    kind: u8,
+    first: usize,
+    n: usize,
+    f: impl FnOnce(&pqtlsn_registry_sentry::Batch, &[u8]) -> Result<T, ProgramError>,
+) -> Result<T, ProgramError> {
+    use pqtlsn_registry_sentry as rs;
+    let (ids, nk) = sentry_keys(att, source, rs::SOURCE_OSV)?;
+    request_ok(request)?;
+    let a = att.try_borrow()?;
+    let v = View(&a);
+    let c = source.try_borrow()?;
+    let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN]).min(S::MAX_NAME)];
+    let template = batch_template(&v, first, n, host).ok_or(no(refuse::EVIDENCE))?;
+    let terms = rs::Terms {
+        source: rs::SOURCE_OSV,
+        server_ids: &ids[..nk],
+        accept: v.accept(),
+        root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
+        template,
+        krate: &[],
+        version: &[],
+    };
+    let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
+    let r = request.try_borrow()?;
+    let rec = seat_record(&r, record)?;
+    let b = rs::batch_of(&r, *request.address().as_array(), &terms, rec.as_deref(), now, n).map_err(|_| no(refuse::EVIDENCE))?;
+    f(&b, &r)
+}
+
+/// The evidence `request` offers for a yank of entry (crate, version): a crates.io reading under the
+/// attestation's sentry's keys and lists, the template recomputed here; `record` is the base
+/// program's attestation account of the request's seat, existing or not.
+#[inline(never)]
+fn yank_evidence(
+    att: &AccountView,
+    source: &AccountView,
+    request: &AccountView,
+    record: &AccountView,
     krate: &[u8],
     version: &[u8],
 ) -> Result<crate::Evidence, ProgramError> {
     use pqtlsn_registry_sentry as rs;
-    let (want_source, want_at) = match kind {
-        crate::YANKED => (rs::SOURCE_CRATES_IO, a32(att, L::SENTRY)?),
-        crate::ADVISORY => (rs::SOURCE_OSV, a32(att, L::OSV_SENTRY)?),
-        _ => return Err(no(refuse::KIND)),
-    };
-    if want_at == [0; 32] {
-        return Err(no(refuse::KIND));
-    }
-    let sentry_program = Address::new_from_array(a32(att, L::SENTRY_PROGRAM)?);
-    if source.address().as_array() != &want_at || !source.owned_by(&sentry_program) || source.data_len() != S::LEN {
-        return Err(no(refuse::SENTRY));
-    }
-    let c = source.try_borrow()?;
-    if c[..8] != S::MAGIC || c[S::SOURCE] != want_source {
-        return Err(no(refuse::SENTRY));
-    }
+    let (ids, nk) = sentry_keys(att, source, rs::SOURCE_CRATES_IO)?;
     request_ok(request)?;
-    let mut ids = [[0u8; 32]; S::MAX_KEYS];
-    let nk = usize::from(c[S::N_KEYS]).min(S::MAX_KEYS);
-    for (k, id) in ids.iter_mut().enumerate().take(nk) {
-        id.copy_from_slice(&c[S::SERVER_IDS + 32 * k..S::SERVER_IDS + 32 * (k + 1)]);
-    }
+    let c = source.try_borrow()?;
     let a = att.try_borrow()?;
-    let v = View(&a);
     let host = &c[S::NAME..S::NAME + usize::from(c[S::NAME_LEN]).min(S::MAX_NAME)];
-    let template = rs::template_digest(&SolKeccak, want_source, host, krate, version).ok_or(no(refuse::EVIDENCE))?;
+    let template = rs::template_digest(&SolKeccak, rs::SOURCE_CRATES_IO, host, krate, version).ok_or(no(refuse::EVIDENCE))?;
     let terms = rs::Terms {
-        source: want_source,
+        source: rs::SOURCE_CRATES_IO,
         server_ids: &ids[..nk],
-        accept: v.accept(),
+        accept: View(&a).accept(),
         root: pqtlsn_sol_wire::deployment::ATTEST_ROOT,
         template,
         krate,
@@ -335,30 +521,45 @@ fn evidence(
     let now = u64::try_from(Clock::get()?.unix_timestamp).unwrap_or(0);
     let r = request.try_borrow()?;
     let at = *request.address().as_array();
-    // The seat's record: at ["attest", seat] of the base program, so that none is left out.
-    let sol = Address::new_from_array(pqtlsn_sol_wire::deployment::BASE_PROGRAM);
-    let seat = r.get(account::request::SEAT..account::request::SEAT + 32).ok_or(no(refuse::EVIDENCE))?;
-    if record.address() != &Address::find_program_address(&[pqtlsn_sol_wire::attest::ATTEST_SEED, seat], &sol).0 {
-        return Err(no(refuse::ACCOUNT));
-    }
-    let rec = if record.owned_by(&sol) { Some(record.try_borrow()?) } else { None };
+    let rec = seat_record(&r, record)?;
     let requester: [u8; 32] = r[account::request::REQUESTER..account::request::REQUESTER + 32].try_into().map_err(|_| no(refuse::EVIDENCE))?;
-    if kind == crate::YANKED {
-        let x = rs::reading_of(&r, at, &terms, rec.as_deref(), now, None).map_err(|_| no(refuse::EVIDENCE))?;
-        Ok(crate::Evidence {
-            request: at,
-            seat: x.seat,
-            requester,
-            date: x.date,
-            slot: x.slot,
-            listed: x.yanked,
-            id: [0; rs::MAX_ADVISORY_ID],
-            id_len: 0,
-        })
-    } else {
-        let x = rs::advisory_of(&r, at, &terms, rec.as_deref(), now).map_err(|_| no(refuse::EVIDENCE))?;
-        Ok(crate::Evidence { request: at, seat: x.seat, requester, date: x.date, slot: x.slot, listed: x.listed(), id: x.id, id_len: x.id_len })
+    let x = rs::reading_of(&r, at, &terms, rec.as_deref(), now, None).map_err(|_| no(refuse::EVIDENCE))?;
+    Ok(crate::Evidence {
+        request: at,
+        seat: x.seat,
+        requester,
+        date: x.date,
+        slot: x.slot,
+        listed: x.yanked,
+        id: [0; rs::MAX_ADVISORY_ID],
+        id_len: 0,
+    })
+}
+
+/// `Sweep`: an OSV batch reading of entries `first .. first + n` records each one's answer.
+fn sweep(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
+    let [caller, att, source, request, record] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if !caller.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
     }
+    attestation_ok(id, att)?;
+    let mut c = crate::Cur(d);
+    let (first, n) = (usize::from(c.u16().map_err(no)?), usize::from(c.u16().map_err(no)?));
+    c.end().map_err(no)?;
+    // Each entry's answer, read before the attestation is written: a bit per entry of the batch.
+    let mut listed = [0u8; crate::layout::MAX_ENTRIES / 8];
+    let date = batch(att, source, request, record, first, n, |b, r| {
+        pqtlsn_registry_sentry::batch_hits(r, |i, _| {
+            let i = i as usize;
+            if let Some(byte) = listed.get_mut(i / 8) {
+                *byte |= 1 << (i % 8);
+            }
+        })
+        .map_err(|_| no(refuse::EVIDENCE))?;
+        Ok(b.date)
+    })?;
+    crate::sweep(&mut att.try_borrow_mut()?, first, n, date, &|i| Ok(listed[i / 8] & (1 << (i % 8)) != 0)).map_err(no)?;
+    Ok(())
 }
 
 fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
@@ -372,18 +573,35 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
     let mut c = crate::Cur(d);
     let index = c.u16().map_err(no)?;
     let kind = c.u8().map_err(no)?;
-    c.end().map_err(no)?;
-    // The entry's names, copied out of the attestation.
-    let mut names = [0u8; 128];
-    let (cl, vl) = {
-        let a = att.try_borrow()?;
-        let e = View(&a).entry(usize::from(index)).ok_or(no(refuse::INDEX))?;
-        let (cl, vl) = (e.krate.len(), e.version.len());
-        names.get_mut(..cl).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(e.krate);
-        names.get_mut(cl..cl + vl).ok_or(no(refuse::ACCOUNT))?.copy_from_slice(e.version);
-        (cl, vl)
+    let ev = match kind {
+        crate::YANKED => {
+            c.end().map_err(no)?;
+            let (krate, version) = entry_names(att, usize::from(index))?;
+            yank_evidence(att, source, request, record, krate.as_slice(), version.as_slice())?
+        }
+        crate::ADVISORY => {
+            let (first, n) = (usize::from(c.u16().map_err(no)?), usize::from(c.u16().map_err(no)?));
+            c.end().map_err(no)?;
+            let i = usize::from(index).checked_sub(first).filter(|&i| i < n).ok_or(no(refuse::INDEX))?;
+            batch(att, source, request, record, first, n, |b, r| {
+                let hit = pqtlsn_registry_sentry::batch_hit(r, i).map_err(|_| no(refuse::EVIDENCE))?;
+                let mut id = [0u8; pqtlsn_registry_sentry::MAX_ADVISORY_ID];
+                let len = hit.map_or(0, <[u8]>::len);
+                id.get_mut(..len).ok_or(no(refuse::EVIDENCE))?.copy_from_slice(hit.unwrap_or_default());
+                Ok(crate::Evidence {
+                    request: b.request,
+                    seat: b.seat,
+                    requester: b.requester,
+                    date: b.date,
+                    slot: b.slot,
+                    listed: hit.is_some(),
+                    id,
+                    id_len: len as u8,
+                })
+            })?
+        }
+        _ => return Err(no(refuse::KIND)),
     };
-    let ev = evidence(att, source, request, record, kind, &names[..cl], &names[cl..cl + vl])?;
     // The flag account: ["flag", attestation, index, kind], created by the first flagger.
     let ix = index.to_le_bytes();
     let k = [kind];
@@ -398,7 +616,7 @@ fn flag(id: &Address, a: &mut [AccountView], d: &[u8]) -> ProgramResult {
         let b = [bump];
         let seeds = [Seed::from(L::FLAG_SEED), Seed::from(att.address().as_ref()), Seed::from(&ix[..]), Seed::from(&k[..]), Seed::from(&b[..])];
         let signer = [Signer::from(&seeds[..])];
-        let len = L::flag::LEN;
+        let len = L::flag::len(usize::from(att.try_borrow()?[L::QUORUM]));
         if fl.lamports() > 0 {
             let need = Rent::get()?.try_minimum_balance(len)?;
             if fl.lamports() < need {

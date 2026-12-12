@@ -261,131 +261,230 @@ fn a_history_compares_with_the_first_and_keeps_the_latest_and_the_yank() {
     assert_eq!((h.latest.date, h.latest.yanked, h.first_yanked), (2000, true, Some(y)));
     assert_eq!(h.take(&rd(10, 3000, 2)), Some(ALARM_CHANGED));
     assert_eq!(h.count, 4);
-    let mut d = vec![0u8; layout::artifact::LEN];
+    let mut d = artifact(false, false);
+    assert_eq!(h.write(&mut d), None, "a first yanked reading needs its slot");
+    assert_eq!(h.need(&d, false), Some(layout::artifact::need(12, true, false)));
+    assert_eq!(h.need(&d, true), Some(layout::artifact::need(12, true, true)), "and a first alarm its slots too");
+    let mut d = artifact(true, false);
     h.write(&mut d).unwrap();
     assert_eq!(d[layout::artifact::YANKED], 0, "the latest reading is unyanked");
     assert_eq!(History::read(&d), Some(h));
+    assert_eq!(artifact_names(&d), Some((&b"serde"[..], &b"1.0.215"[..])));
+}
+
+/// A fresh artifact of serde 1.0.215 with the yank slot and the alarm's if asked.
+fn artifact(yank: bool, alarm: bool) -> Vec<u8> {
+    use layout::artifact as A;
+    let mut d = vec![0u8; A::need(12, yank || alarm, alarm)];
+    d[..8].copy_from_slice(&A::MAGIC);
+    d[A::CRATE_LEN] = 5;
+    d[A::VERSION_LEN] = 7;
+    d[A::NAMES..A::NAMES + 12].copy_from_slice(b"serde1.0.215");
+    d
+}
+
+#[test]
+fn an_artifact_is_its_two_readings_and_names_until_a_yank_or_an_alarm() {
+    use layout::artifact as A;
+    assert_eq!(A::len(12), 56 + 2 * Reading::LEN + 12, "530 bytes for serde 1.0.215");
+    assert!(A::valid_len(A::len(12), 12) && A::valid_len(A::len(12) + A::YANK_LEN, 12) && A::valid_len(A::len(12) + A::YANK_LEN + A::ALARM_LEN, 12));
+    assert!(!A::valid_len(A::len(12) + A::ALARM_LEN, 12), "the alarm's slots come after the yank's");
+    let mut h = History::default();
+    h.take(&rd(10, 1000, 1));
+    let d = artifact(false, false);
+    assert_eq!(h.need(&d, false), Some(A::len(12)), "an unyanked, unalarmed reading needs nothing more");
 }
 
 #[test]
 fn the_alarm_keeps_the_first_and_counts_every_one() {
     use layout::artifact as A;
-    let mut d = vec![0u8; A::LEN];
+    let mut short = artifact(true, false);
+    assert_eq!(raise(&mut short, ALARM_CHANGED, &rd(1, 1, 1), &rd(1, 2, 2), 77, &[3; 32]), None, "no slot for it");
+    let mut d = artifact(true, true);
     raise(&mut d, ALARM_CHANGED, &rd(1, 1, 1), &rd(1, 2, 2), 77, &[3; 32]).unwrap();
     raise(&mut d, ALARM_REPUBLISHED, &rd(4, 4, 4), &rd(5, 5, 5), 78, &[4; 32]).unwrap();
-    assert_eq!(d[A::ALARM], ALARM_CHANGED);
-    assert_eq!(Reading::from_bytes(&d[A::ALARM_B..]), Some(rd(1, 2, 2)));
-    assert_eq!(&d[A::ALARM_BY..A::ALARM_BY + 32], &[3; 32]);
+    assert_eq!(alarm(&d), Some((ALARM_CHANGED, rd(1, 1, 1), rd(1, 2, 2), 77, [3; 32])));
     assert_eq!(u32::from_le_bytes(d[A::ALARM_COUNT..A::ALARM_COUNT + 4].try_into().unwrap()), 2);
 }
 
 const OSV: &[u8] = b"api.osv.dev";
 
-/// `pqtlsn template --url https://api.osv.dev/v1/query --data <body>` printed this digest
-/// (2026-12-10) for the body `{"package":{"name":"time","ecosystem":"crates.io"},"version":"0.3.36"}`:
-/// the template the program recomputes is the POST the prover sends.
+/// Five versions as an attestation lists them, one with a `+`.
+const BATCH: [(&[u8], &[u8]); 5] =
+    [(b"ahash", b"0.7.6"), (b"borsh", b"0.9.3"), (b"serde", b"1.0.215"), (b"time", b"0.3.36"), (b"wasi", b"0.11.0+wasi-snapshot-preview1")];
+
+/// The batch request as text, from the pieces.
+fn batch_text(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
+    osv_batch_body(entries.iter().copied(), |p| body.extend_from_slice(p)).unwrap();
+    let mut head = [0u8; MAX_BATCH_HEAD];
+    let n = osv_batch_head(OSV, body.len(), &mut head).unwrap();
+    [&head[..n], &body[..]].concat()
+}
+
+/// The digest from the pieces [`osv_batch_template`] hands over.
+fn batch_digest(entries: &[(&[u8], &[u8])]) -> [u8; 32] {
+    let (mut head, mut len) = ([0u8; MAX_BATCH_HEAD], [0u8; 4]);
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    osv_batch_template(OSV, entries.iter().copied(), &mut head, &mut len, |p| parts.push(p.to_vec())).unwrap();
+    let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    pqtlsn_wire::Keccak::hashv(&Keccak256, &refs)
+}
+
+/// The batch is the POST the CLI's builder makes, its body the purl form with `+` as `%2B`, and
+/// the digest the program hashes from the pieces is the template digest of that request.
 #[test]
-fn the_osv_template_is_the_clis_post() {
-    let mut out = [0u8; MAX_REQUEST];
-    let n = request_text(SOURCE_OSV, OSV, b"time", b"0.3.36", &mut out).unwrap();
-    let body = br#"{"package":{"name":"time","ecosystem":"crates.io"},"version":"0.3.36"}"#;
-    let mut want =
-        b"POST /v1/query HTTP/1.1\r\nHost: api.osv.dev\r\nUser-Agent: pqtlsn/0.1\r\nAccept: */*\r\nContent-Length: 70\r\nConnection: close\r\n\r\n"
-            .to_vec();
-    want.extend_from_slice(body);
-    assert_eq!(&out[..n], &want[..]);
-    let d = template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap();
-    assert_eq!(hex(&d), "7848f739d692bf90b48d58896116add470cc6207b9c57a63aa722c6ee40161d8");
-    // The longest names still fit, with a three-digit Content-Length.
-    let long = [b'a'; 64];
-    let n = request_text(SOURCE_OSV, OSV, &long, &long[..60], &mut out).unwrap();
-    assert!(out[..n].windows(20).any(|w| w == b"Content-Length: 184\r"));
-    assert_ne!(template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.37"), Some(d), "the version is in the body");
-    assert_eq!(n_queries(SOURCE_OSV), 1);
-    assert_eq!(&queries(SOURCE_OSV).unwrap()[1], &[0u8; pqtlsn_sol_extract::Query::SIZE]);
+fn an_osv_batch_is_the_clis_post_and_its_digest_the_templates() {
+    let text = batch_text(&BATCH);
+    let body = br#"{"queries":[{"package":{"purl":"pkg:cargo/ahash@0.7.6"}},{"package":{"purl":"pkg:cargo/borsh@0.9.3"}},{"package":{"purl":"pkg:cargo/serde@1.0.215"}},{"package":{"purl":"pkg:cargo/time@0.3.36"}},{"package":{"purl":"pkg:cargo/wasi@0.11.0%2Bwasi-snapshot-preview1"}}]}"#;
+    assert_eq!(text, pqtlsn_tls::http::build_post_request("api.osv.dev", "/v1/querybatch", &[], body).unwrap());
+    assert_eq!(osv_batch_body_len(BATCH.iter().copied()), Some(body.len()));
+    let encoded = pqtlsn_tls::request::encode_template(&text, &[]);
+    assert_eq!(batch_digest(&BATCH), pqtlsn_tls::request::template_digest(&encoded));
+    assert_ne!(batch_digest(&BATCH[..4]), batch_digest(&BATCH), "the versions are the template");
+    assert_eq!(osv_batch_body(core::iter::empty(), |_| {}), None, "no version");
+    assert_eq!(osv_batch_body([(&b"a/b"[..], &b"1"[..])], |_| {}), None);
+    // A request longer than one request record is refused.
+    let many: Vec<(Vec<u8>, &[u8])> = (0..400).map(|i| (format!("crate-number-{i:04}").into_bytes(), &b"1.0.0"[..])).collect();
+    let refs: Vec<(&[u8], &[u8])> = many.iter().map(|(c, v)| (c.as_slice(), *v)).collect();
+    let (mut head, mut len) = ([0u8; MAX_BATCH_HEAD], [0u8; 4]);
+    assert_eq!(osv_batch_template(OSV, refs.iter().copied(), &mut head, &mut len, |_| {}), None);
+}
+
+/// Ranges hold every expected hit with room to spare, and tile the batch.
+#[test]
+fn batch_ranges_fit_the_expected_hits_in_eight_queries() {
+    let mut expected = vec![0usize; 224];
+    for i in [3, 4, 5, 6, 7, 8, 9, 50, 51, 52, 53, 54, 55, 56, 120, 121, 122, 200, 223] {
+        expected[i] = 19;
+    }
+    let r = osv_batch_ranges(&expected, 0).unwrap();
+    let mut next = 0;
+    for &(first, count) in r.as_slice() {
+        assert_eq!(first, next);
+        let used: usize = expected[first as usize..(first + u32::from(count)) as usize].iter().filter(|&&l| l > 0).map(|l| 3 + l).sum();
+        assert!(used <= LIST_ROOM, "{first}+{count}: {used}");
+        next = first + u32::from(count);
+    }
+    assert_eq!((next, r.as_slice().len()), (224, 4), "19 hits of 22 bytes: 5 a query");
+    assert_eq!(osv_batch_ranges(&[19; 41], 0), None, "41 hits do not fit 8 queries");
+    assert_eq!(osv_batch_ranges(&[0; 224], 0).unwrap().as_slice(), &[(0, 224)], "no hit: one query");
 }
 
 fn osv_sid() -> [u8; 32] {
     pqtlsn_wire::digest::server_id(&Keccak256, OSV, &SPKI).unwrap()
 }
 
-/// An OSV request account: FULFILLED with `id`, or (None) UNANSWERED with query 0 absent.
-fn osv_account(id: Option<&[u8]>, date: u64) -> Vec<u8> {
-    let q = queries(SOURCE_OSV).unwrap();
-    let results = rq::HEAD_LEN + rq::QUERY_STRIDE;
-    let mut d = vec![0u8; results];
+/// A FULFILLED batch request of [`BATCH`] read in the ranges `ranges`, its answers `outputs` (the
+/// list outputs, one a query).
+fn batch_account(ranges: &[(u32, u16)], outputs: &[Vec<u8>], date: u64) -> Vec<u8> {
+    let nq = ranges.len();
+    let results = rq::HEAD_LEN + nq * rq::QUERY_STRIDE;
+    let mut d = vec![0u8; results + nq.saturating_sub(1) * rq::RESULT_ROW_LEN];
     d[..8].copy_from_slice(&rq::MAGIC);
-    d[rq::N_QUERIES] = 1;
+    d[rq::STATE] = rq::FULFILLED;
+    d[rq::N_QUERIES] = nq as u8;
     d[rq::REQUESTER..rq::REQUESTER + 32].copy_from_slice(&[9; 32]);
     d[rq::SEAT..rq::SEAT + 32].copy_from_slice(&SEAT);
     d[rq::SUBMITTER..rq::SUBMITTER + 32].copy_from_slice(&PROVER);
     d[rq::SERVER_ID..rq::SERVER_ID + 32].copy_from_slice(&osv_sid());
-    d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap());
+    d[rq::TEMPLATE..rq::TEMPLATE + 32].copy_from_slice(&batch_digest(&BATCH));
     d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&date.to_le_bytes());
     d[rq::RESULT_SLOT..rq::RESULT_SLOT + 8].copy_from_slice(&42u64.to_le_bytes());
-    d[rq::QUERY..rq::QUERY + rq::QUERY_SIZE].copy_from_slice(&q[0]);
     d[rq::RESULTS..rq::RESULTS + 4].copy_from_slice(&(results as u32).to_le_bytes());
-    match id {
-        Some(v) => {
-            d[rq::STATE] = rq::FULFILLED;
-            d[rq::RESULT_KIND] = TYPE_STRING;
-            d[rq::RESULT_LEN] = v.len() as u8;
-            d[rq::RESULT_VALUE..rq::RESULT_VALUE + v.len()].copy_from_slice(v);
-        }
-        None => {
-            d[rq::STATE] = rq::UNANSWERED;
-            d[rq::RESULT_QUERY] = 0;
-            d[rq::RESULT_CODE..rq::RESULT_CODE + 4].copy_from_slice(&48u32.to_le_bytes());
+    for (k, (&(first, count), out)) in ranges.iter().zip(outputs).enumerate() {
+        d[rq::QUERY + k * rq::QUERY_STRIDE..rq::QUERY + k * rq::QUERY_STRIDE + rq::QUERY_SIZE]
+            .copy_from_slice(&osv_batch_query(first, count).unwrap());
+        if k == 0 {
+            d[rq::RESULT_KIND] = pqtlsn_sol_extract::TYPE_LIST;
+            d[rq::RESULT_LEN] = out.len() as u8;
+            d[rq::RESULT_VALUE..rq::RESULT_VALUE + out.len()].copy_from_slice(out);
+        } else {
+            let at = results + (k - 1) * rq::RESULT_ROW_LEN;
+            d[at + 4] = pqtlsn_sol_extract::TYPE_LIST;
+            d[at + 5] = out.len() as u8;
+            d[at + 8..at + 8 + out.len()].copy_from_slice(out);
         }
     }
     d
 }
 
-fn advisory(d: &[u8]) -> Result<Advisory, u32> {
+/// A list output: `n` results, then the items.
+fn list(n: u16, items: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut o = n.to_le_bytes().to_vec();
+    for (ix, v) in items {
+        o.extend(ix.to_le_bytes());
+        o.push(v.len() as u8);
+        o.extend(*v);
+    }
+    o
+}
+
+fn batch(d: &[u8], entries: usize) -> Result<Batch, u32> {
     let ids = [osv_sid()];
-    let template = template_digest(&Keccak256, SOURCE_OSV, OSV, b"time", b"0.3.36").unwrap();
-    let t = Terms { source: SOURCE_OSV, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template, krate: b"", version: b"" };
-    advisory_of(d, [1; 32], &t, None, NOW)
-}
-
-#[test]
-fn an_osv_reading_names_the_first_advisory_or_none() {
-    let a = advisory(&osv_account(Some(b"RUSTSEC-2026-0009"), NOW - 5)).unwrap();
-    assert!(a.listed());
-    assert_eq!(&a.id[..usize::from(a.id_len)], b"RUSTSEC-2026-0009");
-    assert_eq!((a.seat, a.submitter, a.requester, a.date, a.slot, a.request), (SEAT, PROVER, [9; 32], NOW - 5, 42, [1; 32]));
-    let clean = advisory(&osv_account(None, NOW - 5)).unwrap();
-    assert!(!clean.listed());
-    // Old readings count (a flag records a date, not a freshness).
-    assert!(advisory(&osv_account(Some(b"GHSA-r6v5-fh4h-64xc"), NOW - 10_000_000)).is_ok());
-}
-
-#[test]
-fn every_term_of_an_osv_reading_is_checked() {
-    let base = osv_account(Some(b"RUSTSEC-2026-0009"), NOW);
-    let edit = |b: &[u8], f: &dyn Fn(&mut Vec<u8>)| {
-        let mut d = b.to_vec();
-        f(&mut d);
-        advisory(&d)
+    let t = Terms {
+        source: SOURCE_OSV,
+        server_ids: &ids,
+        accept: accept(&[]),
+        root: INTEL_ROOT,
+        template: batch_digest(&BATCH),
+        krate: b"",
+        version: b"",
     };
-    assert_eq!(edit(&base, &|d| d[rq::STATE] = rq::RELEASED), Err(refuse::NOT_FULFILLED));
-    assert_eq!(edit(&base, &|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
-    assert_eq!(edit(&base, &|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
-    assert_eq!(edit(&base, &|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE), "another crate or version");
-    assert_eq!(edit(&base, &|d| d[rq::QUERY + 4] ^= 1), Err(refuse::QUERIES));
-    assert_eq!(edit(&base, &|d| d[rq::N_QUERIES] = 2), Err(refuse::QUERIES));
-    assert_eq!(edit(&base, &|d| d[rq::SEAT] ^= 1), Err(refuse::SEAT));
-    assert_eq!(edit(&base, &|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW + 61).to_le_bytes())), Err(refuse::DATE));
-    assert_eq!(edit(&base, &|d| d[rq::RESULT_VALUE] = b'"'), Err(refuse::VALUE), "an id with a quote");
-    assert_eq!(edit(&base, &|d| d[rq::RESULT_KIND] = pqtlsn_sol_extract::TYPE_NUMBER), Err(refuse::VALUE));
-    let clean = osv_account(None, NOW);
-    assert_eq!(edit(&clean, &|d| d[rq::RESULT_CODE] = 46), Err(refuse::VALUE), "null is not 'none listed'");
-    assert_eq!(edit(&clean, &|d| d[rq::RESULT_CODE] = 5), Err(refuse::NOT_FULFILLED), "a non-200 says nothing");
-    assert_eq!(edit(&clean, &|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].fill(0)), Err(refuse::NOT_FULFILLED));
-    // A crates.io reading is not an OSV one, and the other way round.
+    batch_of(d, [1; 32], &t, None, NOW, entries)
+}
+
+/// The batch names an advisory for ahash and borsh's and none for the other three: those are
+/// authenticated negatives, at the reading's one `Date`.
+#[test]
+fn a_batch_reading_names_each_versions_first_advisory_or_none() {
+    let ranges = [(0, 3), (3, 2)];
+    let d = batch_account(&ranges, &[list(5, &[(0, b"RUSTSEC-2026-0001"), (1, b"RUSTSEC-2023-0033")]), list(5, &[])], NOW - 5);
+    let b = batch(&d, 5).unwrap();
+    assert_eq!((b.seat, b.submitter, b.requester, b.date, b.slot, b.request), (SEAT, PROVER, [9; 32], NOW - 5, 42, [1; 32]));
+    assert_eq!(batch_hit(&d, 0), Ok(Some(&b"RUSTSEC-2026-0001"[..])));
+    assert_eq!(batch_hit(&d, 1), Ok(Some(&b"RUSTSEC-2023-0033"[..])));
+    for i in 2..5 {
+        assert_eq!(batch_hit(&d, i), Ok(None), "{i}: none listed");
+    }
+    assert_eq!(batch_hit(&d, 5), Err(refuse::VALUE), "past the batch");
+}
+
+#[test]
+fn every_term_of_a_batch_reading_is_checked() {
+    let ranges = [(0, 3), (3, 2)];
+    let good = || batch_account(&ranges, &[list(5, &[(0, b"RUSTSEC-2026-0001")]), list(5, &[(4, b"GHSA-r6v5-fh4h-64xc")])], NOW);
+    let edit = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut d = good();
+        f(&mut d);
+        batch(&d, 5)
+    };
+    assert!(batch(&good(), 5).is_ok());
+    assert_eq!(batch(&good(), 4), Err(refuse::QUERIES), "the ranges tile another batch");
+    assert_eq!(edit(&|d| d[rq::STATE] = rq::UNANSWERED), Err(refuse::NOT_FULFILLED));
+    assert_eq!(edit(&|d| d[rq::REQUEST_SHAPE] = rq::SHAPE_PROVER_TAIL), Err(refuse::POLICY));
+    assert_eq!(edit(&|d| d[rq::SERVER_ID] ^= 1), Err(refuse::SERVER));
+    assert_eq!(edit(&|d| d[rq::TEMPLATE] ^= 1), Err(refuse::TEMPLATE), "other versions");
+    assert_eq!(edit(&|d| d[rq::SEAT] ^= 1), Err(refuse::SEAT));
+    assert_eq!(edit(&|d| d[rq::RESULT_DATE..rq::RESULT_DATE + 8].copy_from_slice(&(NOW + 61).to_le_bytes())), Err(refuse::DATE));
+    // Queries that leave a gap, overlap, or are not the list query.
+    let gap = batch_account(&[(0, 2), (3, 2)], &[list(5, &[]), list(5, &[])], NOW);
+    assert_eq!(batch(&gap, 5), Err(refuse::QUERIES));
+    let overlap = batch_account(&[(0, 3), (2, 3)], &[list(5, &[]), list(5, &[])], NOW);
+    assert_eq!(batch(&overlap, 5), Err(refuse::QUERIES));
+    assert_eq!(edit(&|d| d[rq::QUERY + 100] ^= 1), Err(refuse::QUERIES), "another path");
+    // Answers: a count that is not the batch's, an item outside its query's range, out of order, an id
+    // with a quote, another kind.
+    let bad = |out: Vec<u8>| batch(&batch_account(&ranges, &[out, list(5, &[])], NOW), 5);
+    assert_eq!(bad(list(6, &[])), Err(refuse::VALUE), "OSV answered six results for five queries");
+    assert_eq!(bad(list(5, &[(3, b"X")])), Err(refuse::VALUE), "result 3 is the second query's");
+    assert_eq!(bad(list(5, &[(1, b"X"), (0, b"Y")])), Err(refuse::VALUE));
+    assert_eq!(bad(list(5, &[(1, b"a\"b")])), Err(refuse::VALUE));
+    assert_eq!(edit(&|d| d[rq::RESULT_KIND] = TYPE_STRING), Err(refuse::VALUE));
+    // A crates.io reading is not a batch, and the other way round.
     let ids = [osv_sid()];
-    let t = Terms { source: SRC, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"time", version: b"0.3.36" };
-    assert_eq!(advisory_of(&base, [1; 32], &t, None, NOW), Err(refuse::TERMS));
+    let t = Terms { source: SRC, server_ids: &ids, accept: accept(&[]), root: INTEL_ROOT, template: [0; 32], krate: b"", version: b"" };
+    assert_eq!(batch_of(&good(), [1; 32], &t, None, NOW, 5), Err(refuse::TERMS));
     let t = Terms { source: SOURCE_OSV, ..t };
     assert_eq!(reading_of(&good(), [1; 32], &t, None, NOW, None), Err(refuse::TERMS));
 }

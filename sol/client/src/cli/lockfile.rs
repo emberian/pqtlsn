@@ -1,19 +1,23 @@
 //! `pqtlsn-sol lockfile`: the lockfile watchtower (`sol/lockfile`, `docs/LOCKFILE_ATTESTATION.md`).
 //!
-//! A program's publisher (or anyone) attests its `Cargo.lock` (`attest --subject PROGRAM`): every
-//! crates.io entry, with a bounty for each seat reading still missing, and the seats (by address or
-//! by measurement) and provers whose readings count, fixed then (default: the sentry's). Keepers
-//! read the wanted entries through the registry sentry, asking seats the attestation accepts at
-//! random (live attested seats with a listed measurement included, found by their records), proved
-//! by the keeper's own key where the lists take it and otherwise by a listed prover its pool request
-//! names, and are paid as the readings count (`keep`); a reader checks a lockfile against
-//! the attestations of a program under its own terms (`verify`). After it completes, `watch` keeps
-//! the attestation's yanks and advisories flagged.
+//! A program's publisher (or anyone) attests its dependency closure (`attest --subject PROGRAM
+//! --lockfile Cargo.lock --package NAME`): every crates.io package the program's package reaches by
+//! normal and build edges, read from the lockfile and its workspace members' manifests beside it,
+//! with a bounty for each seat reading still missing, and the seats (by address or by measurement)
+//! and provers whose readings count, fixed then (default: the sentry's). Keepers read the wanted
+//! entries through the registry sentry, asking seats the attestation accepts at random (live
+//! attested seats with a listed measurement included, found by their records), proved by the
+//! keeper's own key where the lists take it and otherwise by a listed prover its pool request
+//! names, and count each reading from its request while it is open, paid as it counts, a yank it
+//! shows flagged in the same flow (`keep`); a reader checks a lockfile against the attestations of
+//! a program under its own terms (`verify`, which recomputes the closure of the root package the
+//! attestation names). After it completes, `watch` keeps the attestation's yanks flagged and its
+//! advisories read, every entry in one OSV session per batch, negatives included.
 //!
 //! `--subject` is always the attested program.
 
 use crate::answer::Answer;
-use crate::cli::sentry::{print_lists, read_one, seat_or_only, send, AcceptArgs, Sentry, Which};
+use crate::cli::sentry::{print_lists, read_batch, read_one, seat_or_only, send, AcceptArgs, Sentry, Which};
 use crate::ctx::{App, Ctx, Global};
 use crate::keeper::{self, KeepArgs, Keeper};
 use crate::lockfile::{self as lf, AttIx, Lock};
@@ -44,12 +48,11 @@ pub enum Cmd {
     /// bounty is paid to you, the requester).
     Keep(KeepWanted),
     /// Keep the flags of attestations accepting your seat: poll crates.io's index and OSV with
-    /// ordinary HTTP; on a yank or an advisory a flag lacks, one notarized reading, then Flag.
+    /// ordinary HTTP; on a yank a flag lacks, one notarized reading, then Flag; for advisories, one
+    /// notarized OSV batch reading of every entry (Sweep: the negatives, dated) and the flags.
     Watch(WatchArgs),
     /// Flag an entry with a concluded reading (anyone may; the reading's requester is paid).
     Flag(FlagArgs),
-    /// Count every recorded reading that can count now (anyone may).
-    Fill(AttArg),
     /// Return a lapsed attestation's unpaid bounty to its payer.
     Reclaim(AttArg),
     /// Close your attestation (its rent and what is left of its deposit back to you).
@@ -61,9 +64,13 @@ pub struct AttestArgs {
     /// The attested program.
     #[arg(long)]
     pub subject: String,
-    /// The program's Cargo.lock.
+    /// The program's Cargo.lock (its workspace's, with the members' Cargo.toml beside it).
     #[arg(long)]
     pub lockfile: PathBuf,
+    /// The program's package, whose dependency closure is attested. Default: the lockfile's only
+    /// path package.
+    #[arg(long)]
+    pub package: Option<String>,
     /// Whose readings count (default, if none of these is given: the sentry's lists as they are
     /// now). Fixed at creation.
     #[command(flatten)]
@@ -117,7 +124,8 @@ pub struct VerifyArgs {
     /// The attested program.
     #[arg(long)]
     pub subject: String,
-    /// The lockfile to check.
+    /// The lockfile to check (its workspace's, with the members' Cargo.toml beside it): the
+    /// closure of the package an attestation names is recomputed from it.
     #[arg(long)]
     pub lockfile: PathBuf,
     /// A seat you trust (name or address; repeat). Default: the profile's seats.
@@ -203,6 +211,12 @@ pub struct FlagArgs {
     /// The concluded reading.
     #[arg(long)]
     pub request: String,
+    /// An advisory's batch reading covers the entries from this index...
+    #[arg(long, required_if_eq("kind", "advisory"))]
+    pub first: Option<u16>,
+    /// ...this many of them.
+    #[arg(long, required_if_eq("kind", "advisory"))]
+    pub count: Option<u16>,
 }
 
 #[derive(clap::Args)]
@@ -225,13 +239,6 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
         }
         Cmd::Watch(a) => w.watch(&a, out),
         Cmd::Flag(a) => w.flag(&a, out),
-        Cmd::Fill(a) => {
-            let at = crate::net::addr("attestation", &a.attestation)?;
-            let n = w.fill_all(&at, out)?;
-            out.line(format!("{n} reading(s) counted"));
-            out.set("counted", n);
-            w.print(&at, out)
-        }
         Cmd::Reclaim(a) => {
             let at = crate::net::addr("attestation", &a.attestation)?;
             let d = w.attestation(&at)?;
@@ -251,9 +258,16 @@ pub fn run(g: &Global, c: Cmd, out: &mut Out) -> Res<()> {
     }
 }
 
-fn read_lock(path: &Path) -> Res<Lock> {
-    lf::parse(&std::fs::read_to_string(path).map_err(|e| format!("--lockfile {}: {e}", path.display()))?)
-        .map_err(|e| format!("--lockfile {}: {e}", path.display()))
+/// The closure of `package` (default: the only path package) in the lockfile at `path`.
+fn read_lock(path: &Path, package: Option<&str>) -> Res<Lock> {
+    let root = match package {
+        Some(p) => p.to_string(),
+        None => match lf::path_packages(path)?.as_slice() {
+            [one] => one.clone(),
+            many => return Err(format!("--package: the program's package, one of the lockfile's path packages: {}", many.join(", "))),
+        },
+    };
+    lf::read(path, &root).map_err(|e| format!("--lockfile {}: {e}", path.display()))
 }
 
 fn entries_word(n: u32) -> &'static str {
@@ -264,12 +278,12 @@ fn entries_word(n: u32) -> &'static str {
     }
 }
 
-/// A seat reading that can count now: entry, seat reading, requester, and whether it names the
-/// entry's checksum.
-struct Fillable {
+/// An artifact's reading that can count while POSTING: entry, artifact, which reading, and whether
+/// it names the entry's checksum.
+struct Reusable {
     index: u16,
-    at: Address,
-    requester: Address,
+    artifact: Address,
+    latest: bool,
     agrees: bool,
 }
 
@@ -300,61 +314,55 @@ impl<'a> Watchtower<'a> {
         Ok(())
     }
 
-    /// The seat readings that can count now, at most what each entry still needs: every seat
-    /// reading the attestation's sentry holds of a wanted entry, from a seat and a prover the
-    /// attestation accepts, not counted yet (one listing of the sentry's seat readings).
-    fn fillable(&self, d: &[u8]) -> Res<Vec<Fillable>> {
+    /// The sentry's readings that can count while POSTING, at most what each entry still needs:
+    /// each wanted entry's artifact's first and latest reading, from a seat and a prover the
+    /// attestation accepts, not counted yet (one listing of the artifacts).
+    fn reusable(&self, d: &[u8]) -> Res<Vec<Reusable>> {
         let v = View(d);
         let (sentry_program, sentry) = (v.a32(L::SENTRY_PROGRAM), v.a32(L::SENTRY));
         let accept = v.accept();
-        let mut by_artifact: HashMap<Address, Vec<(Address, reg::SeatReading)>> = HashMap::new();
-        for (at, sr) in lf::seat_readings(&self.ctx.chain, &sentry_program, &sentry)? {
-            by_artifact.entry(sr.artifact).or_default().push((at, sr));
-        }
+        let wanted: Vec<(usize, Address)> = (0..v.posted())
+            .filter_map(|i| v.entry(i).map(|e| (i, e)))
+            .filter(|(_, e)| e.state == la::WANTED)
+            .map(|(i, e)| (i, lf::artifact(&sentry_program, &sentry, &String::from_utf8_lossy(e.krate), &String::from_utf8_lossy(e.version))))
+            .collect();
+        let accounts = self.ctx.chain.accounts(&wanted.iter().map(|w| w.1).collect::<Vec<_>>())?;
         let mut out = Vec::new();
-        for i in 0..v.posted() {
-            let e = v.entry(i).ok_or("an entry the attestation does not hold")?;
-            if e.state != la::WANTED {
+        for ((i, art), acc) in wanted.into_iter().zip(accounts) {
+            let Some(acc) = acc.filter(|a| a.owner == sentry_program && crate::cli::sentry::is_artifact(&a.data)) else { continue };
+            let (Some(e), Some(h)) = (v.entry(i), reg::History::read(&acc.data)) else { continue };
+            if h.count == 0 {
                 continue;
             }
-            let art = lf::artifact(&sentry_program, &sentry, &String::from_utf8_lossy(e.krate), &String::from_utf8_lossy(e.version));
             let mut room = usize::from(v.quorum()).saturating_sub(e.count());
-            for (at, sr) in by_artifact.get(&art).into_iter().flatten() {
-                let r = &sr.reading;
-                if room == 0 {
-                    break;
+            let mut seen: Vec<[u8; 32]> = Vec::new();
+            for (latest, r) in [(false, h.first), (true, h.latest)] {
+                if room == 0 || seen.contains(&r.seat) {
+                    continue;
                 }
+                seen.push(r.seat);
                 if pqtlsn_sol_wire::accept::listed(e.counted, &r.seat) || accept.answer(&r.seat, &r.submitter, r.appraisal.as_ref()).is_err() {
                     continue;
                 }
                 room -= 1;
-                out.push(Fillable { index: i as u16, at: *at, requester: sr.requester, agrees: r.checksum == e.checksum });
+                out.push(Reusable { index: i as u16, artifact: art, latest, agrees: r.checksum == e.checksum });
             }
         }
         Ok(out)
     }
 
-    /// Count every seat reading that can count now, five a transaction; while OPEN, the
-    /// requesters' DREGG accounts are created first where missing (the sender paying their rent).
-    /// A reading that names another checksum is sent first and alone: it fails the attestation,
-    /// after which no other counts.
-    fn fill_all(&self, at: &Address, out: &Out) -> Res<usize> {
+    /// While POSTING, count every reading the sentry already holds that can count, eight a
+    /// transaction, unpaid. A reading that names another checksum is sent first and alone: it fails
+    /// the attestation, after which no other counts.
+    fn reuse_all(&self, at: &Address, out: &Out) -> Res<usize> {
         let d = self.attestation(at)?;
-        let open = View(&d).state() == la::OPEN;
-        let mut items = self.fillable(&d)?;
+        let mut items = self.reusable(&d)?;
         if let Some(k) = items.iter().position(|f| !f.agrees) {
             items = vec![items.swap_remove(k)];
         }
-        let me = self.ctx.keypair()?.address();
-        for group in items.chunks(5) {
-            let mut ixs = Vec::new();
-            for f in group {
-                let (token, create) =
-                    if open { self.ctx.token_to("requester", &f.requester, &me, out)? } else { (self.ctx.token_of(&f.requester)?, None) };
-                ixs.extend(create);
-                ixs.push(self.ix.fill(*at, f.at, token, f.index));
-            }
-            send(self.ctx, "lockfile_fill", &ixs, out)?;
+        for group in items.chunks(8) {
+            let ixs: Vec<Instruction> = group.iter().map(|f| self.ix.reuse(*at, f.artifact, f.index, f.latest)).collect();
+            send(self.ctx, "lockfile_reuse", &ixs, out)?;
         }
         Ok(items.len())
     }
@@ -366,13 +374,21 @@ impl<'a> Watchtower<'a> {
         }
         let subject = crate::net::addr("--subject", &a.subject)?;
         let sentry = Sentry::load(self.ctx, &a.which)?;
-        let lock = read_lock(&a.lockfile)?;
+        let lock = read_lock(&a.lockfile, a.package.as_deref())?;
         for (n, v, s) in &lock.others {
-            out.note(format!("not attested (not crates.io): {n} {v} {s}"));
+            out.note(format!("in the closure, not attested (not crates.io): {n} {v} {s}"));
+        }
+        if !lock.unread.is_empty() {
+            // Every workspace member's manifest is under the lockfile's directory: a reached path
+            // crate with none there is outside the workspace, and the lockfile holds none of its
+            // dev-dependencies.
+            out.note(format!("path crates outside the workspace (no dev-dependency of theirs is in the lockfile): {}", lock.unread.join(", ")));
         }
         out.note(format!(
-            "{} crates.io entries, {} path crates (the source tree), {} others",
+            "the closure of {}: {} of the lockfile's {} crates.io entries, {} path crates (the source tree), {} others",
+            lock.root,
             lock.entries.len(),
+            lock.lockfile_entries,
             lock.paths.len(),
             lock.others.len()
         ));
@@ -419,7 +435,7 @@ impl<'a> Watchtower<'a> {
         for b in lock.post_batches(900) {
             send(self.ctx, "lockfile_post", &[self.ix.post(p, at, &b)], out)?;
         }
-        let found = self.fill_all(&at, out)?;
+        let found = self.reuse_all(&at, out)?;
         let d = self.attestation(&at)?;
         if View(&d).state() == la::FAILED {
             print_attestation(&at, &d, out);
@@ -559,9 +575,7 @@ impl<'a> Watchtower<'a> {
         if v.quorum() < a.quorum {
             no.push(format!("quorum {} < {}", v.quorum(), a.quorum));
         }
-        if v.a32(L::DIGEST) != lock.digest() {
-            no.push("its entries digest differs from this lockfile's".into());
-        }
+        no.extend(lf::closure_objection(d, lock, a.allow_others));
         match current {
             Some((slot, authority)) => {
                 if v.u64(L::DEPLOY_SLOT) != slot {
@@ -588,14 +602,6 @@ impl<'a> Watchtower<'a> {
     fn verify(&self, a: &VerifyArgs, out: &mut Out) -> Res<()> {
         let subject = crate::net::addr("--subject", &a.subject)?;
         let sentry = Sentry::load(self.ctx, &a.which)?;
-        let lock = read_lock(&a.lockfile)?;
-        if !lock.others.is_empty() && !a.allow_others {
-            let names: Vec<String> = lock.others.iter().map(|(n, v, s)| format!("{n} {v} ({s})")).collect();
-            return Err(format!(
-                "the lockfile has dependencies from outside crates.io, which no attestation covers (--allow-others): {}",
-                names.join("; ")
-            ));
-        }
         let names: Vec<String> = if a.seats.is_empty() {
             self.ctx.profile.seats.iter().filter(|(_, s)| s.account.is_some()).map(|(n, _)| n.clone()).collect()
         } else {
@@ -619,8 +625,18 @@ impl<'a> Watchtower<'a> {
             );
         let atts = lf::attestations(&self.ctx.chain, &self.ix.program, Some(&subject))?;
         let mut rejected = Vec::new();
+        // The closure of each root an attestation names, computed once.
+        let mut locks: HashMap<String, Res<Lock>> = HashMap::new();
         for (at, d) in &atts {
-            let mut no = self.objections(d, &lock, &sentry, &trusted, &measurements, a, current)?;
+            let root = String::from_utf8_lossy(View(d).root()).into_owned();
+            let lock = match locks.entry(root.clone()).or_insert_with(|| lf::read(&a.lockfile, &root)) {
+                Ok(l) => l,
+                Err(e) => {
+                    rejected.push(format!("{} refused: its package {root}: {e}", b58(at)));
+                    continue;
+                }
+            };
+            let mut no = self.objections(d, lock, &sentry, &trusted, &measurements, a, current)?;
             let flags = self.flag_list(at, d)?;
             if a.refuse_flagged {
                 for f in flags.iter().filter(|f| f["confirmed"] == true) {
@@ -638,7 +654,23 @@ impl<'a> Watchtower<'a> {
                 let ms: Vec<String> = v.accept().measurements.chunks_exact(32).map(hex).collect();
                 let by = if ms.is_empty() { String::new() } else { format!(" or attested seats running [{}]", ms.join(", ")) };
                 out.line(format!("verified: every entry attested by {} of [{}]{by}", v.quorum(), seat_names.join(", ")));
-                out.line(format!("  attestation {}  {} crates.io {}", b58(at), v.n_entries(), entries_word(v.n_entries() as u32)));
+                out.line(format!(
+                    "  attestation {}  {} crates.io {}: the closure of {} ({} of the lockfile's {})",
+                    b58(at),
+                    v.n_entries(),
+                    entries_word(v.n_entries() as u32),
+                    lock.root,
+                    lock.entries.len(),
+                    lock.lockfile_entries
+                ));
+                let (read, listed, oldest) = advisory_summary(&v);
+                if read > 0 {
+                    out.line(format!(
+                        "  OSV: {read} of {} entries read, {listed} with an advisory, the oldest reading dated {}",
+                        v.n_entries(),
+                        crate::out::iso_date(oldest)
+                    ));
+                }
                 for f in flags.iter().filter(|f| f["confirmed"] == true) {
                     out.line(format!(
                         "  flag {} {} {} {}",
@@ -650,6 +682,7 @@ impl<'a> Watchtower<'a> {
                 }
                 out.set("verified", true);
                 out.set("attestation", b58(at));
+                out.set("root", lock.root.clone());
                 out.set("seats", seat_names);
                 out.set("measurements", ms);
                 out.set("quorum", v.quorum());
@@ -670,7 +703,8 @@ impl<'a> Watchtower<'a> {
     }
 
     /// The `Flag` of entry `index` of attestation `att` (bytes `d`) with `request` (from `seat`,
-    /// of `requester`), preceded by the creation of each requester's account it would pay.
+    /// of `requester`; an advisory's a batch reading of entries `batch` = (first, n)), preceded by
+    /// the creation of each requester's account it would pay.
     #[allow(clippy::too_many_arguments)]
     fn flag_ixs(
         &self,
@@ -681,6 +715,7 @@ impl<'a> Watchtower<'a> {
         request: &Address,
         seat: &Address,
         requester: &Address,
+        batch: Option<(u16, u16)>,
         out: &Out,
     ) -> Res<Vec<Instruction>> {
         let v = View(d);
@@ -694,7 +729,7 @@ impl<'a> Watchtower<'a> {
             ixs.extend(create);
             tokens.push(t);
         }
-        ixs.push(self.ix.flag(me, *att, index, kind, source, *request, *seat, &tokens));
+        ixs.push(self.ix.flag(me, *att, index, kind, source, *request, *seat, batch, &tokens));
         Ok(ixs)
     }
 
@@ -709,7 +744,8 @@ impl<'a> Watchtower<'a> {
         let rd = crate::finish::request(self.ctx, &req)?;
         let seat: Address = rd[rq::SEAT..rq::SEAT + 32].try_into().expect("32");
         let requester: Address = rd[rq::REQUESTER..rq::REQUESTER + 32].try_into().expect("32");
-        let ixs = self.flag_ixs(&at, &d, a.index, kind, &req, &seat, &requester, out)?;
+        let batch = a.first.zip(a.count).filter(|_| kind == la::ADVISORY);
+        let ixs = self.flag_ixs(&at, &d, a.index, kind, &req, &seat, &requester, batch, out)?;
         send(self.ctx, "lockfile_flag", &ixs, out)?;
         let d = self.attestation(&at)?;
         let flags = self.flag_list(&at, &d)?;
@@ -776,10 +812,11 @@ struct WantedKeeper<'a, 'b> {
 /// An entry wanted.
 struct Wanted {
     attestation: Address,
+    index: u16,
     krate: String,
     version: String,
     sentry: Address,
-    /// The seats it needs no reading of: counted already, or holding one already.
+    /// The seats it needs no reading of: counted already.
     exclude: Vec<Address>,
 }
 
@@ -802,25 +839,13 @@ impl Keeper for WantedKeeper<'_, '_> {
                 out.note(format!("attestation {}: no reading can count: {why}", b58(&at)));
                 continue;
             }
-            self.w.fill_all(&at, out)?;
-            let d = self.w.attestation(&at)?;
-            let v = View(&d);
-            // The seats that hold a reading the attestation can count (through a prover it accepts).
-            let mut held: HashMap<Address, Vec<Address>> = HashMap::new();
-            for (_, sr) in lf::seat_readings(&ctx.chain, &sentry.ix.program, &sentry.at)? {
-                if v.accept().prover(&sr.reading.submitter).is_ok() {
-                    held.entry(sr.artifact).or_default().push(sr.reading.seat);
-                }
-            }
             for i in 0..v.posted() {
                 let e = v.entry(i).ok_or("an entry the attestation does not hold")?;
                 if e.state != la::WANTED {
                     continue;
                 }
                 let (krate, version) = (String::from_utf8_lossy(e.krate).into_owned(), String::from_utf8_lossy(e.version).into_owned());
-                let art = sentry.ix.artifact(&sentry.at, &krate, &version);
-                let mut exclude: Vec<Address> = e.counted.chunks_exact(32).map(|s| s.try_into().expect("32")).collect();
-                exclude.extend(held.get(&art).into_iter().flatten());
+                let exclude: Vec<Address> = e.counted.chunks_exact(32).map(|s| s.try_into().expect("32")).collect();
                 if self.seat.is_some_and(|s| exclude.contains(&s)) {
                     continue;
                 }
@@ -829,7 +854,7 @@ impl Keeper for WantedKeeper<'_, '_> {
                     out.note(format!("{krate} {version}: another keeper's request {} is {}; left to it", b58(&r), rq::state_name(st)));
                     continue;
                 }
-                list.push(Wanted { attestation: at, krate, version, sentry: sentry.at, exclude });
+                list.push(Wanted { attestation: at, index: i as u16, krate, version, sentry: sentry.at, exclude });
             }
         }
         Ok(list)
@@ -856,22 +881,36 @@ impl Keeper for WantedKeeper<'_, '_> {
                 c
             }
         };
-        let who = crate::sentry::proving(&ctx.keypair()?.address(), &[mine, theirs.accept()])?;
-        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &seats, who, &mut |_, _, _| Ok(Value::Null), out)?;
+        let me = ctx.keypair()?.address();
+        let who = crate::sentry::proving(&me, &[mine, theirs.accept()])?;
+        let w = self.w;
+        let (att, index, sentry_at) = (e.attestation, e.index, e.sentry);
+        // While the request is open: count it (its requester, this key, paid), and flag a yank it
+        // shows with the same reading.
+        let mut then = |req: &Address, ans: &Answer, out: &Out| -> Res<Value> {
+            if ans.state != rq::FULFILLED {
+                return Ok(Value::Null);
+            }
+            let (token, create) = ctx.token_to("requester", &me, &me, out)?;
+            let ixs: Vec<Instruction> = create.into_iter().chain([w.ix.fill(att, sentry_at, *req, ans.seat, token, index)]).collect();
+            let fill = send(ctx, "lockfile_fill", &ixs, out).map_or_else(|x| format!("refused: {x}"), |l| l.line());
+            let yanked = ans.values.get(4).and_then(Option::as_deref) == Some(&b"true"[..]);
+            let flag = if yanked {
+                let d = w.attestation(&att)?;
+                let ixs = w.flag_ixs(&att, &d, index, la::YANKED, req, &ans.seat, &me, None, out)?;
+                Value::from(send(ctx, "lockfile_flag", &ixs, out).map_or_else(|x| format!("refused: {x}"), |l| l.line()))
+            } else {
+                Value::Null
+            };
+            Ok(json!({"fill": fill, "yank_flag": flag}))
+        };
+        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &seats, who, &mut then, out)?;
         row["attestation"] = b58(&e.attestation).into();
-        if row["recorded"] == true && self.w.attestation(&e.attestation).is_ok_and(|d| View(&d).state() == la::OPEN) {
-            let counted = self.w.fill_all(&e.attestation, out).map_err(|x| format!("recorded, but counting it failed: {x}"))?;
-            let d = self.w.attestation(&e.attestation)?;
-            let v = View(&d);
-            let have = (0..v.posted())
-                .filter_map(|i| v.entry(i))
-                .find(|x| String::from_utf8_lossy(x.krate) == e.krate && String::from_utf8_lossy(x.version) == e.version)
-                .map_or(0, |x| x.count());
-            let line = format!("{} {}/{}", row["line"].as_str().unwrap_or_default(), have, v.quorum());
-            row["line"] = line.into();
-            row["counted"] = counted.into();
-            row["attestation_state"] = lf::state_name(v.state()).into();
-        }
+        let d = self.w.attestation(&e.attestation)?;
+        let v = View(&d);
+        let have = v.entry(usize::from(e.index)).map_or(0, |x| x.count());
+        row["line"] = format!("{} counted {}/{}", row["line"].as_str().unwrap_or_default(), have, v.quorum()).into();
+        row["attestation_state"] = lf::state_name(v.state()).into();
         Ok(row)
     }
 
@@ -981,15 +1020,55 @@ struct WatchKeeper<'a, 'b> {
     osv_base: String,
 }
 
-struct Watched {
-    krate: String,
-    version: String,
-    kind: u8,
-    listed_now: bool,
-    /// The source sentry (the attestations' sentry for a yank, their OSV sentry for an advisory).
-    source: Address,
-    /// The (attestation, entry) pairs to flag.
-    targets: Vec<(Address, u16)>,
+/// One reading the watch needs from this keeper's seat.
+enum Watched {
+    /// A crates.io reading of one version: its yank flag in each attestation listing it.
+    Yank {
+        krate: String,
+        version: String,
+        listed_now: bool,
+        /// The attestations' sentry.
+        source: Address,
+        /// The (attestation, entry) pairs to flag.
+        targets: Vec<(Address, u16)>,
+    },
+    /// An OSV batch reading of one attestation's entries `first ..`: their sweep, and the flags it
+    /// raises or updates.
+    Advisories { attestation: Address, source: Address, first: u16, names: Vec<(String, String)>, ranges: reg::Ranges },
+}
+
+/// The runs of attestation `v`'s entries an OSV batch reads (each one request record and at most
+/// eight list queries; `expected[i]` the length of entry *i*'s first advisory id as polled, 0 for
+/// none): `(first, n, ranges)`. `None` if one entry alone does not fit.
+fn batches(v: &View<'_>, expected: &[usize]) -> Option<Vec<(usize, usize, reg::Ranges)>> {
+    let mut out = Vec::new();
+    let mut first = 0usize;
+    let fits = |first: usize, n: usize| -> Option<reg::Ranges> {
+        let mut head = [0u8; reg::MAX_BATCH_HEAD];
+        let body = reg::osv_batch_body_len(v.names(first, n)?)?;
+        let h = reg::osv_batch_head(b"api.osv.dev", body, &mut head)?;
+        (h + body <= reg::MAX_BATCH_TEMPLATE).then_some(())?;
+        reg::osv_batch_ranges(&expected[first..first + n], 0)
+    };
+    while first < v.posted() {
+        let mut n = 1;
+        let mut best = fits(first, 1)?;
+        while first + n < v.posted() {
+            match fits(first, n + 1) {
+                Some(r) => (n, best) = (n + 1, r),
+                None => break,
+            }
+        }
+        out.push((first, n, best));
+        first += n;
+    }
+    Some(out)
+}
+
+/// What attestation `v`'s OSV readings say: entries read, entries listed, the oldest reading's date.
+fn advisory_summary(v: &View<'_>) -> (usize, usize, u64) {
+    let read: Vec<_> = (0..v.posted()).filter_map(|i| v.entry(i)).filter(|e| e.advisory != la::ADV_UNREAD).collect();
+    (read.len(), read.iter().filter(|e| e.advisory == la::ADV_LISTED).count(), read.iter().map(|e| e.advisory_date).min().unwrap_or(0))
 }
 
 impl Keeper for WatchKeeper<'_, '_> {
@@ -1002,7 +1081,7 @@ impl Keeper for WatchKeeper<'_, '_> {
         let ctx = self.w.ctx;
         // (crate, version) -> the attestations listing it that accept this seat: (address, index).
         let mut watched: BTreeMap<(String, String), Vec<(Address, u16)>> = BTreeMap::new();
-        let mut atts: HashMap<Address, Vec<u8>> = HashMap::new();
+        let mut atts: BTreeMap<Address, Vec<u8>> = BTreeMap::new();
         for (at, d) in lf::attestations(&ctx.chain, &self.w.ix.program, self.subject.as_ref())? {
             let v = View(&d);
             if v.state() == la::POSTING || v.accept().seat(&self.seat, self.appraisal.as_ref()).is_err() {
@@ -1054,27 +1133,63 @@ impl Keeper for WatchKeeper<'_, '_> {
         ));
         let mut list = Vec::new();
         for (key, sites) in &watched {
-            for kind in [la::YANKED, la::ADVISORY] {
-                let listed_now = match kind {
-                    la::YANKED => yanked.get(key).copied(),
-                    _ => advisories.get(key).map(|v| !v.is_empty()),
-                };
-                let Some(listed_now) = listed_now else { continue };
-                // One reading per source sentry: the attestations naming another are another entry.
-                let mut by_source: BTreeMap<Address, Vec<(Address, u16)>> = BTreeMap::new();
-                for &(at, i) in sites {
-                    let d = &atts[&at];
-                    let source = View(d).a32(if kind == la::ADVISORY { L::OSV_SENTRY } else { L::SENTRY });
-                    if source == [0; 32] {
-                        continue;
-                    }
-                    let fd = ctx.chain.account(&self.w.ix.flag_address(&at, i, kind))?.map(|a| a.data);
-                    if needs(fd.as_deref(), &self.seat, listed_now) {
-                        by_source.entry(source).or_default().push((at, i));
-                    }
+            let Some(&listed_now) = yanked.get(key) else { continue };
+            // One reading per sentry: the attestations naming another are another entry.
+            let mut by_source: BTreeMap<Address, Vec<(Address, u16)>> = BTreeMap::new();
+            for &(at, i) in sites {
+                let fd = ctx.chain.account(&self.w.ix.flag_address(&at, i, la::YANKED))?.map(|a| a.data);
+                if needs(fd.as_deref(), &self.seat, listed_now) {
+                    by_source.entry(View(&atts[&at]).a32(L::SENTRY)).or_default().push((at, i));
                 }
-                for (source, targets) in by_source {
-                    list.push(Watched { krate: key.0.clone(), version: key.1.clone(), kind, listed_now, source, targets });
+            }
+            for (source, targets) in by_source {
+                list.push(Watched::Yank { krate: key.0.clone(), version: key.1.clone(), listed_now, source, targets });
+            }
+        }
+        if advisories.is_empty() {
+            return Ok(list);
+        }
+        // Advisories: per attestation, a batch reading of each run of entries any of whose recorded
+        // answers is missing or differs from the poll, or whose flags lack this seat's evidence.
+        for (at, d) in &atts {
+            let v = View(d);
+            let source = v.a32(L::OSV_SENTRY);
+            if source == [0; 32] {
+                continue;
+            }
+            let polled: Vec<Option<&String>> = (0..v.posted())
+                .filter_map(|i| v.entry(i))
+                .map(|e| {
+                    advisories
+                        .get(&(String::from_utf8_lossy(e.krate).into_owned(), String::from_utf8_lossy(e.version).into_owned()))
+                        .and_then(|ids| ids.first())
+                })
+                .collect();
+            let expected: Vec<usize> = polled.iter().map(|id| id.map_or(0, String::len)).collect();
+            let Some(runs) = batches(&v, &expected) else {
+                out.note(format!("attestation {}: an entry with more advisory id than one list query holds", b58(at)));
+                continue;
+            };
+            let flags: HashMap<(usize, u8), Vec<u8>> = lf::flags(&ctx.chain, &self.w.ix.program, Some(at))?
+                .into_iter()
+                .filter_map(|(_, fd)| la::FlagView::new(&fd).map(|f| ((f.index(), f.kind()), fd.clone())))
+                .collect();
+            for (first, n, ranges) in runs {
+                let need = (first..first + n).any(|i| {
+                    let Some(e) = v.entry(i) else { return false };
+                    let listed = polled[i].is_some();
+                    e.advisory == la::ADV_UNREAD
+                        || (e.advisory == la::ADV_LISTED) != listed
+                        || needs(flags.get(&(i, la::ADVISORY)).map(Vec::as_slice), &self.seat, listed)
+                });
+                if need {
+                    let names = v
+                        .names(first, n)
+                        .into_iter()
+                        .flatten()
+                        .map(|(c, ver)| (String::from_utf8_lossy(c).into_owned(), String::from_utf8_lossy(ver).into_owned()))
+                        .collect();
+                    list.push(Watched::Advisories { attestation: *at, source, first: first as u16, names, ranges });
                 }
             }
         }
@@ -1082,53 +1197,110 @@ impl Keeper for WatchKeeper<'_, '_> {
     }
 
     fn label(&self, e: &Watched) -> String {
-        format!("{} {} {}", e.krate, e.version, lf::kind_name(e.kind))
+        match e {
+            Watched::Yank { krate, version, .. } => format!("{krate} {version} YANKED"),
+            Watched::Advisories { attestation, first, names, .. } => {
+                format!("{} entries {}..{} ADVISORY", b58(attestation), first, usize::from(*first) + names.len())
+            }
+        }
     }
 
     fn work(&mut self, e: Watched, out: &Out) -> Res<Value> {
+        match e {
+            Watched::Yank { krate, version, listed_now, source, targets } => self.yank(&krate, &version, listed_now, source, &targets, out),
+            Watched::Advisories { attestation, source, first, names, ranges } => self.advisories(attestation, source, first, &names, &ranges, out),
+        }
+    }
+}
+
+impl WatchKeeper<'_, '_> {
+    /// One crates.io reading of (crate, version) from this seat, flagging each target.
+    fn yank(&self, krate: &str, version: &str, listed_now: bool, source: Address, targets: &[(Address, u16)], out: &Out) -> Res<Value> {
         let ctx = self.w.ctx;
         let w = self.w;
         let seat = self.seat;
         let me = ctx.keypair()?.address();
-        let sentry = Sentry::at(ctx, w.sentries, e.source)?;
+        let sentry = Sentry::at(ctx, w.sentries, source)?;
         let flag_with = |req: &Address, requester: &Address, out: &Out| -> Value {
-            let sent: Vec<Value> = e
-                .targets
+            let sent: Vec<Value> = targets
                 .iter()
                 .map(|(at, i)| {
                     let r = w
                         .attestation(at)
-                        .and_then(|d| w.flag_ixs(at, &d, *i, e.kind, req, &seat, requester, out))
+                        .and_then(|d| w.flag_ixs(at, &d, *i, la::YANKED, req, &seat, requester, None, out))
                         .and_then(|ixs| send(ctx, "lockfile_flag", &ixs, out));
                     json!({"attestation": b58(at), "entry": i, "flag": r.map_or_else(|x| format!("refused: {x}"), |l| l.line())})
                 })
                 .collect();
             sent.into()
         };
-        let template = sentry.template(&e.krate, &e.version)?;
+        let template = sentry.template(krate, version)?;
         let like = w.requests_like(&template, &me)?;
         if let Some((r, st, _)) = like.iter().find(|&&(_, st, _)| st <= rq::RELEASED) {
             return Ok(json!({"line": format!("another keeper's request {} is {}: left to it", b58(r), rq::state_name(*st)), "skipped": true}));
         }
         // A reading concluded and not yet closed is used as it is.
-        if let Some(&(req, st, _)) = like.iter().filter(|&&(_, st, _)| st == rq::FULFILLED || st == rq::UNANSWERED).max_by_key(|x| x.2) {
+        if let Some(&(req, st, _)) = like.iter().filter(|&&(_, st, _)| st == rq::FULFILLED).max_by_key(|x| x.2) {
             let d = crate::finish::request(ctx, &req)?;
             let requester: Address = d[rq::REQUESTER..rq::REQUESTER + 32].try_into().expect("32");
             let flagged = flag_with(&req, &requester, out);
             return Ok(
-                json!({"line": format!("request {} {} (reused)  flagged", b58(&req), rq::state_name(st)), "request": b58(&req), "reused": true, "flags": flagged, "listed_by_poll": e.listed_now}),
+                json!({"line": format!("request {} {} (reused)  flagged", b58(&req), rq::state_name(st)), "request": b58(&req), "reused": true, "flags": flagged, "listed_by_poll": listed_now}),
             );
         }
         let mut then = |req: &Address, _: &Answer, out: &Out| Ok(flag_with(req, &me, out));
         // Proved by this key if every list takes it, else by a prover every list takes.
-        let datas = e.targets.iter().map(|(at, _)| w.attestation(at)).collect::<Res<Vec<_>>>()?;
+        let datas = targets.iter().map(|(at, _)| w.attestation(at)).collect::<Res<Vec<_>>>()?;
         let theirs = sentry.lists().flat();
         let accepts: Vec<_> = datas.iter().map(|d| View(d).accept()).chain([theirs.accept()]).collect();
         let who = crate::sentry::proving(&me, &accepts)?;
-        let mut row = read_one(ctx, &sentry, &e.krate, &e.version, &[seat], who, &mut then, out)?;
+        let mut row = read_one(ctx, &sentry, krate, version, &[seat], who, &mut then, out)?;
         row["line"] = format!("{}  flagged", row["line"].as_str().unwrap_or_default()).into();
-        row["kind"] = lf::kind_name(e.kind).into();
-        row["listed_by_poll"] = e.listed_now.into();
+        row["kind"] = lf::kind_name(la::YANKED).into();
+        row["listed_by_poll"] = listed_now.into();
+        Ok(row)
+    }
+
+    /// One OSV batch reading of attestation `att`'s entries `first .. first + names.len()` from this
+    /// seat: their sweep, then the flags it raises or updates for this seat.
+    fn advisories(&self, att: Address, source: Address, first: u16, names: &[(String, String)], ranges: &reg::Ranges, out: &Out) -> Res<Value> {
+        let ctx = self.w.ctx;
+        let w = self.w;
+        let seat = self.seat;
+        let me = ctx.keypair()?.address();
+        let sentry = Sentry::at(ctx, w.sentries, source)?;
+        let n = names.len() as u16;
+        let mut then = |req: &Address, ans: &Answer, out: &Out| -> Res<Value> {
+            if ans.state != rq::FULFILLED {
+                return Ok(Value::Null);
+            }
+            let swept = send(ctx, "lockfile_sweep", &[w.ix.sweep(me, att, source, *req, ans.seat, first, n)], out)
+                .map_or_else(|x| format!("refused: {x}"), |l| l.line());
+            let rd = crate::finish::request(ctx, req)?;
+            let mut flagged = Vec::new();
+            for i in 0..usize::from(n) {
+                let listed = reg::batch_hit(&rd, i).map_err(|c| format!("the batch's result {i}: refusal {c}"))?.is_some();
+                let index = first + i as u16;
+                let fd = ctx.chain.account(&w.ix.flag_address(&att, index, la::ADVISORY))?.map(|a| a.data);
+                if !needs(fd.as_deref(), &seat, listed) {
+                    continue;
+                }
+                let d = w.attestation(&att)?;
+                let r = w
+                    .flag_ixs(&att, &d, index, la::ADVISORY, req, &ans.seat, &me, Some((first, n)), out)
+                    .and_then(|ixs| send(ctx, "lockfile_flag", &ixs, out));
+                flagged.push(json!({"entry": index, "listed": listed, "flag": r.map_or_else(|x| format!("refused: {x}"), |l| l.line())}));
+            }
+            Ok(json!({"sweep": swept, "flags": flagged}))
+        };
+        let d = w.attestation(&att)?;
+        let theirs = sentry.lists().flat();
+        let who = crate::sentry::proving(&me, &[View(&d).accept(), theirs.accept()])?;
+        let mut row = read_batch(ctx, &sentry, names, ranges, &[seat], who, &mut then, out)?;
+        row["line"] = format!("{}  swept", row["line"].as_str().unwrap_or_default()).into();
+        row["kind"] = lf::kind_name(la::ADVISORY).into();
+        row["attestation"] = b58(&att).into();
+        row["entries"] = json!([first, first + n]);
         Ok(row)
     }
 }
@@ -1145,7 +1317,21 @@ fn summary_line(d: &[u8]) -> String {
 
 fn print_attestation(at: &Address, d: &[u8], out: &mut Out) {
     let v = View(d);
-    out.line(format!("  subject {}  sentry {}  quorum {}", b58(&v.a32(L::SUBJECT)), b58(&v.a32(L::SENTRY)), v.quorum()));
+    out.line(format!(
+        "  subject {} (package {})  sentry {}  quorum {}",
+        b58(&v.a32(L::SUBJECT)),
+        String::from_utf8_lossy(v.root()),
+        b58(&v.a32(L::SENTRY)),
+        v.quorum()
+    ));
+    let (read, listed, oldest) = advisory_summary(&v);
+    if read > 0 {
+        out.line(format!(
+            "  OSV: {read} of {} entries read, {listed} with an advisory, the oldest reading dated {}",
+            v.n_entries(),
+            crate::out::iso_date(oldest)
+        ));
+    }
     print_lists(&Lists::of(&v.accept()), out);
     out.line(format!("  bounty {} DREGG a reading: {} owed, {} paid", dregg(v.u64(L::BOUNTY)), dregg(v.u64(L::OWED)), dregg(v.u64(L::PAID))));
     out.line(format!("  entries digest {}  lockfile sha256 {}", hex(&v.a32(L::DIGEST)), hex(&v.a32(L::LOCKFILE_SHA256))));
@@ -1153,6 +1339,8 @@ fn print_attestation(at: &Address, d: &[u8], out: &mut Out) {
     out.set("attestation", b58(at));
     out.set("state", lf::state_name(v.state()));
     out.set("subject", b58(&v.a32(L::SUBJECT)));
+    out.set("root", String::from_utf8_lossy(v.root()));
+    out.set("advisories", json!({"read": read, "listed": listed, "oldest_date_unix": oldest}));
     out.set("payer", b58(&v.a32(L::PAYER)));
     out.set("sentry", b58(&v.a32(L::SENTRY)));
     out.set("authority_signed", d[L::AUTHORITY_SIGNED] == 1);
@@ -1174,22 +1362,21 @@ fn print_attestation(at: &Address, d: &[u8], out: &mut Out) {
     out.set("watch_until", v.u64(L::WATCH_UNTIL));
     if v.state() == la::FAILED {
         let i = u32::from_le_bytes(d[L::FAIL_ENTRY..L::FAIL_ENTRY + 4].try_into().expect("4")) as usize;
-        if let (Some(e), Some(sr)) = (v.entry(i), reg::SeatReading::from_bytes(&d[L::FAIL_READING..L::FAIL_READING + reg::layout::seat_reading::LEN]))
-        {
+        if let (Some(e), Some(r)) = (v.entry(i), reg::Reading::from_bytes(&d[L::FAIL_READING..])) {
             out.line(format!(
                 "  FAILED at {} {}: the lockfile says {}, seat {} read {} (request {})",
                 String::from_utf8_lossy(e.krate),
                 String::from_utf8_lossy(e.version),
                 hex(&e.checksum),
-                b58(&sr.reading.seat),
-                hex(&sr.reading.checksum),
-                b58(&sr.reading.request)
+                b58(&r.seat),
+                hex(&r.checksum),
+                b58(&r.request)
             ));
             out.set(
                 "failed",
                 json!({"entry": i, "crate": String::from_utf8_lossy(e.krate), "version": String::from_utf8_lossy(e.version),
-                    "lockfile_checksum": hex(&e.checksum), "seat": b58(&sr.reading.seat), "registry_checksum": hex(&sr.reading.checksum),
-                    "request": b58(&sr.reading.request), "requester": b58(&sr.requester)}),
+                    "lockfile_checksum": hex(&e.checksum), "seat": b58(&r.seat), "registry_checksum": hex(&r.checksum),
+                    "request": b58(&r.request), "requester": b58(&v.a32(L::FAIL_REQUESTER))}),
             );
         }
     }
