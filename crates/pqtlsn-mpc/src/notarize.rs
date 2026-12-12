@@ -547,13 +547,7 @@ pub fn decrypt_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], ch
 /// # Errors
 ///
 /// Where reading stops ([`Stopped`]).
-pub fn open_response(
-    suite: CipherSuite,
-    sats: &[u8],
-    records: &[Vec<u8>],
-    check: Check,
-    over: bool,
-) -> std::result::Result<OpenedResponse, Stopped> {
+pub fn open_response(suite: CipherSuite, sats: &[u8], records: &[Vec<u8>], check: Check, over: bool) -> std::result::Result<OpenedResponse, Stopped> {
     use pqtlsn_wire::check as rule;
     let checked = check != Check::Off;
     let hl = suite.hash().out_len();

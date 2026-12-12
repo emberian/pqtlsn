@@ -209,7 +209,7 @@ Length: 1688 bytes.
 
 ### Request event body
 
-`sol_log_data` with `["pqtlsn/request", body]` when an `Open` concludes a request (kind concluded 1) and when `Settle` pays it out (kind settled 2): the request's state, result code and responses read whole as the instruction left them, its serving seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded, and response 0's query 0 (`RESULT_LEN` bytes of `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).
+`sol_log_data` with `["pqtlsn/request", body]` when an `Open` concludes a request (kind concluded 1) and when `Settle` pays it out (kind settled 2): the request's state, result code and responses read whole as the instruction left them, its serving seat and submitter, the slot, the statement digest, `R` and the seat's link-key hash its commitment recorded (all zero for a request nothing committed), the response check it demanded and whether the committed records cross its limit (its `OVER`, which waives `NO_CLOSE`), and response 0's query 0 (`RESULT_LEN` bytes of `VALUE`, at most 128). The body is `VALUE` plus `RESULT_LEN` bytes long (`pqtlsn_sol_wire::account::event::request_event`).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -225,11 +225,12 @@ Length: 1688 bytes.
 | 143 | 32 | `RESP_COMMIT` | 32 |
 | 175 | 32 | `SEAT_LINK_KEY` | 32 |
 | 207 | 1 | `CHECK` | u8 |
-| 208 | 1 | `RESULT_KIND` | u8 |
-| 209 | 1 | `RESULT_LEN` | u8 |
-| 210 | 128 | `VALUE` | bytes |
+| 208 | 1 | `OVER` | u8 (1: the committed records cross a limit) |
+| 209 | 1 | `RESULT_KIND` | u8 |
+| 210 | 1 | `RESULT_LEN` | u8 |
+| 211 | 128 | `VALUE` | bytes |
 
-Length: 338 bytes.
+Length: 339 bytes.
 
 ## Signed bytes
 

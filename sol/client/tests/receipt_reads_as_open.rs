@@ -228,7 +228,9 @@ fn a_receipt_reads_a_response_as_open_does_under_and_without_the_check() {
         let recs = stream(&mut rng, &sats, suite, wire);
         let over = rng.below(2) == 0;
         let mut reads = Vec::new();
-        for (m, (check, wire_check)) in [(Check::Tags, CHECK_TAGS), (Check::Off, 0), (Check::TagsAndClose, CHECK_TAGS | CHECK_CLOSE)].into_iter().enumerate() {
+        for (m, (check, wire_check)) in
+            [(Check::Tags, CHECK_TAGS), (Check::Off, 0), (Check::TagsAndClose, CHECK_TAGS | CHECK_CLOSE)].into_iter().enumerate()
+        {
             let chain = chain_read(&recs, &sats, wire, wire_check, over);
             let receipt = open_response(cipher, &sats, &recs, check, over);
             let stop = receipt.as_ref().err().map(|s| s.record);
