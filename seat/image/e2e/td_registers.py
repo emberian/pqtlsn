@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The TDX measurement registers the TEST platform reports for a seat image booted under OVMF + swtpm
 (no TDX here): what the e2e host hands the test quote device through fw_cfg (opt/pqtlsn/test-td),
-and the measurement a consumer pins for that boot.
+and the image and platform a consumer pins for that boot.
 
     td_registers.py --measure measure.json --ovmf OVMF_CODE_4M.fd --smp 2 --mem 2048 --issued UNIX \
                     --out test-td.json
@@ -21,12 +21,20 @@ How each register is emulated, beside what real TDX puts there:
   RTMR3, MRCONFIGID, MROWNERCONFIG: zero, as the image leaves RTMR3 and as a host that sets nothing leaves the
          other two. TDATTRIBUTES: SEPT_VE_DISABLE alone. XFAM: the test PKI's (pqtlsn_attest::test_pki::Spec).
 
-measurement = SHA-256("pqtlsn/measurement/v2" || MRTD || RTMR0 || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID ||
-MROWNERCONFIG || TDATTRIBUTES || XFAM), as pqtlsn_attest::binding::measurement (version 2).
+image = SHA-256("pqtlsn/image/v3" || RTMR1 || RTMR2 || RTMR3 || MRCONFIGID || MROWNERCONFIG) and
+platform = SHA-256("pqtlsn/platform/v3" || MRTD || RTMR0 || TDATTRIBUTES || XFAM), as
+pqtlsn_attest::binding::{image, platform} (measurement version 3; seat/image/eventlog.py's
+image_hash and platform_hash). Another machine shape is another RTMR0: the same image on another
+platform.
 """
 import argparse
 import hashlib
 import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from eventlog import image_hash, platform_hash  # noqa: E402  (seat/image/eventlog.py)
 
 
 # What pqtlsn_attest::test_pki::Spec::default() puts in a TD report beside the registers above.
@@ -34,9 +42,13 @@ TD_ATTRIBUTES = bytes([0, 0, 0, 0x10, 0, 0, 0, 0])
 XFAM = bytes([0xE7, 0x02, 0x06, 0, 0, 0, 0, 0])
 
 
-def measurement(mrtd, rtmr0, rtmr1, rtmr2, td_attributes=TD_ATTRIBUTES):
+def image(rtmr1, rtmr2):
     zero = b"\0" * 48
-    return hashlib.sha256(b"pqtlsn/measurement/v2" + mrtd + rtmr0 + rtmr1 + rtmr2 + zero + zero + zero + td_attributes + XFAM).hexdigest()
+    return image_hash(rtmr1, rtmr2, zero, zero, zero).hex()
+
+
+def platform(mrtd, rtmr0, td_attributes=TD_ATTRIBUTES):
+    return platform_hash(mrtd, rtmr0, td_attributes, XFAM).hex()
 
 
 def extend(reg, data):
@@ -61,10 +73,9 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     mrtd, r0, r1, r2 = registers(json.load(open(a.measure)), a.ovmf, a.smp, a.mem)
-    m = measurement(mrtd, r0, r1, r2)
     with open(a.out, "w") as f:
         json.dump({"mrtd": mrtd.hex(), "rtmr": [r0.hex(), r1.hex(), r2.hex()], "issued": a.issued}, f)
-    print(json.dumps({"measurement": m, "mrtd": mrtd.hex(), "rtmr0": r0.hex(), "rtmr1": r1.hex(), "rtmr2": r2.hex()}))
+    print(json.dumps({"image": image(r1, r2), "platform": platform(mrtd, r0), "mrtd": mrtd.hex(), "rtmr0": r0.hex(), "rtmr1": r1.hex(), "rtmr2": r2.hex()}))
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """The attested seat end to end, with our own keys: the TEST seat image under QEMU (OVMF + swtpm, no
 TDX), a local validator (`pqtlsn-sol local up`) running the program built with `attest-test-root`, TLS RPC providers on
 distinct names with certificates from a test CA the image pins, test-PKI collateral, a real prover
-session against a real server, a consumer program that accepts the answer by measurement, and the
+session against a real server, a consumer program that accepts the answer by image and platform, and the
 refusals, the hostile host's among them. README.md beside this file says what each case shows.
 
     seat/image/e2e/e2e.py --dir W [--cases all|main,binding,...]
@@ -560,6 +560,14 @@ class Vm:
             return next((e for e in self.events() if e.get("ev") == ev and (identity is None or e.get("identity") == identity) and pred(e)), None)
         return wait_for(f, secs, f"vm {self.name}: {ev} of {identity or 'any identity'}")
 
+    def keys(self, secs, pred=lambda e: True, identity="e2e/0"):
+        """The seat's keys line (`link_key_sha3`, `link_key_keccak`) with the `jorts_pk` of the
+        `jorts_key` line the same process printed after it (the Jorts key is made beside the
+        host's input and the chain's first reads)."""
+        k = self.event("keys", secs, pred, identity)
+        j = self.event("jorts_key", secs, lambda e: e.get("generation") == k.get("generation") and e["t"] >= k["t"], identity)
+        return {**k, "jorts_pk": j["jorts_pk"], "jorts_height": j.get("height")}
+
     def tail(self, n=40):
         try:
             return "".join(open(self.serial, errors="replace").readlines()[-n:])
@@ -603,13 +611,27 @@ def sol(name, *args, profile="e2e", keypair=None, check=True, profiles=None):
     return sh(name, [bins()["sol"], "--profiles", profiles or os.path.join(W, "home", "profiles.toml"), "--profile", profile, "-y", *k, *args], check=check)
 
 
+def measured(x):
+    """The `{image, platform}` pair of a seat's `quote` line, a record (`check_attestation`) or
+    `td_registers.py`'s output: what a consumer's lists name (measurement version 3)."""
+    return {"image": x["image"], "platform": x["platform"]}
+
+
+def policy_args(measurements):
+    """`--image` and `--platform` for a consumer's attested policy accepting these `{image,
+    platform}` pairs: every image listed, every platform listed (the consumer takes a listed image
+    on any listed platform)."""
+    images = list(dict.fromkeys(m["image"] for m in measurements))
+    platforms = list(dict.fromkeys(m["platform"] for m in measurements))
+    return [x for i in images for x in ("--image", i)] + [x for p in platforms for x in ("--platform", p)]
+
+
 def consumer_init(measurements, tag, profile="e2e"):
     """Init with no seat (any seat may be asked), then the attested policy: the test root and these
-    measurements."""
+    `{image, platform}` pairs."""
     sol(f"consumer-init-{tag}", "consumer", "init", URL, "--pointer", POINTER, "--type", "number", "--any-seat", "--spki", REPORT["spki"],
         "--seat-fee", "0", "--max-age-s", "3600", profile=profile)
-    sol(f"consumer-init-attested-{tag}", "consumer", "init-attested", "--root", "test", *[x for m in measurements for x in ("--measurement", m)],
-        profile=profile)
+    sol(f"consumer-init-attested-{tag}", "consumer", "init-attested", "--root", "test", *policy_args(measurements), profile=profile)
 
 
 def kp(name):
@@ -667,14 +689,17 @@ def check_attestation(seat, vm_keys):
     d = account(att)
     if d is None:
         return None
-    # pqtlsn_sol_wire::attest::attestation (PQSLATT3, 512 bytes).
-    if len(d) != 512 or d[:8] != b"PQSLATT3":
+    # pqtlsn_sol_wire::attest::attestation (PQSLATT4, 528 bytes): the record's fields, then its
+    # appraisal block (attest::appraisal, 248 bytes) at APPRAISAL 280.
+    if len(d) != 528 or d[:8] != b"PQSLATT4":
         raise RuntimeError(f"{att}: not an attestation record ({len(d)} bytes, magic {d[:8]!r})")
     i64 = lambda o: int.from_bytes(d[o:o + 8], "little", signed=True)  # noqa: E731
-    return {"attestation": att, "magic": d[:8].decode(), "status": d[43], "measurement_version": d[44], "pk": d[48:88].hex(),
-            "measurement": d[88:120].hex(), "link_key_hash": d[120:152].hex(), "root": d[152:184].hex(), "slot": i64(200), "unix": i64(208),
-            "valid_until": i64(216), "quote_slot": i64(224), "quote_digest": d[240:272].hex(),
-            "pk_is_seats": d[48:88].hex() == vm_keys["jorts_pk"], "link_key_is_seats": d[120:152].hex() == vm_keys["link_key_keccak"]}
+    ap = 280
+    return {"attestation": att, "magic": d[:8].decode(), "pk": d[40:80].hex(), "payer": d[80:112].hex(), "link_key_hash": d[112:144].hex(),
+            "slot": i64(144), "valid_until": i64(152), "quote_slot": i64(160), "collateral_issued": i64(168), "quote_digest": d[176:208].hex(),
+            "tee": d[ap], "status": d[ap + 3], "measurement_version": d[ap + 4], "tcb_date": i64(ap + 8), "unix": i64(ap + 16),
+            "image": d[ap + 40:ap + 72].hex(), "platform": d[ap + 72:ap + 104].hex(), "root": d[ap + 104:ap + 136].hex(),
+            "pk_is_seats": d[40:80].hex() == vm_keys["jorts_pk"], "link_key_is_seats": d[112:144].hex() == vm_keys["link_key_keccak"]}
 
 
 # --- The cases -----------------------------------------------------------------------------------

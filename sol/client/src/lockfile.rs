@@ -496,15 +496,18 @@ source = "git+https://github.com/someone/forked?rev=abc#abcdef"
     }
 
     /// The default bounty is what the keeper pays for the reading, so a keeper never loses by
-    /// default: 81.9 DREGG proving itself (78 for the checked seat, 5% to the builders); with a
-    /// prover named, the prover's checked fee and one KiB of template too, and the seat's KiB.
+    /// default: its share of one checked batch request of 21 readings of 3,028 bytes, whose
+    /// escrow at the stock floors (5% to the builders) is 321.216 DREGG proving itself, 15.296 a
+    /// reading; with a prover named, the prover's fee and the template list's bytes too, 836.346
+    /// DREGG, 39.826 a reading.
     #[test]
     fn the_default_bounty_covers_the_keepers_outlay() {
-        use pqtlsn_sol_wire::fees::DREGG;
+        let per = crate::cli::sentry::VERSION_RESPONSE;
+        assert_eq!((per, crate::cli::sentry::checksum_batch(per)), (3_028, 21));
         let open = crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() };
-        assert_eq!(default_bounty(&open), 81 * DREGG + 900_000);
+        assert_eq!(default_bounty(&open), 321_216_000 / 21);
         let named = crate::sentry::Lists { provers: vec![[2; 32]], ..open };
-        assert_eq!(default_bounty(&named), (80_000_000 + 4_200_000 + 78_000_000 + 4_200_000) * 105 / 100);
+        assert_eq!(default_bounty(&named), 836_346_000 / 21);
         assert!(default_bounty(&named) > default_bounty(&crate::sentry::Lists { seats: vec![[1; 32]], ..Default::default() }));
     }
 

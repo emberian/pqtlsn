@@ -54,9 +54,14 @@ def run(E, a):
         R["quote_issued"] = now - 31 * DAY
         _, regs = E.td_registers(E.SHAPE, R["quote_issued"], "main")
         _, regs2 = E.td_registers(E.OTHER_SHAPE, R["quote_issued"], "other")
-        R["measurement"], R["measurement_other_shape"] = regs["measurement"], regs2["measurement"]
+        # What a consumer pins (measurement version 3): the image, and the platform it runs on. The
+        # other machine shape is another RTMR0: the same image on another platform.
+        R["measurement"], R["measurement_other_shape"] = E.measured(regs), E.measured(regs2)
         R["registers"] = regs
-        E.log(f"image sha256 {R['image_sha256']}; measurement {regs['measurement']} (smp {E.SHAPE['smp']}); other shape {regs2['measurement']}")
+        if R["measurement_other_shape"]["image"] != R["measurement"]["image"] or R["measurement_other_shape"]["platform"] == R["measurement"]["platform"]:
+            raise RuntimeError(f"the other shape is not the same image on another platform: {R['measurement']} vs {R['measurement_other_shape']}")
+        E.log(f"image sha256 {R['image_sha256']}; image {regs['image']}, platform {regs['platform']} (smp {E.SHAPE['smp']}); "
+              f"other shape's platform {regs2['platform']}")
         E.proxies()
         E.prover_proxy()
         if a.cases == "setup":
@@ -74,13 +79,13 @@ def run(E, a):
             vm, _ = E.boot_seat("s1")
             vms.append(vm)
             s1["vm"] = vm
-            keys = vm.event("keys", 240)
+            keys = vm.keys(240)
             q = vm.event("quote", 120)
             seat = vm.event("seat", 120)
             s1.update(keys=keys, quote=q, seat=seat["seat"], expiry=seat["expiry_slot"])
-            if q["measurement"] != R["measurement"]:
-                raise RuntimeError(f"the quote's measurement {q['measurement']} is not the harness's {R['measurement']}")
-            out = {"seat": seat["seat"], "measurement": q["measurement"], "jorts_pk": keys["jorts_pk"], "refusals": {}}
+            if E.measured(q) != R["measurement"]:
+                raise RuntimeError(f"the quote's image and platform {E.measured(q)} are not the harness's {R['measurement']}")
+            out = {"seat": seat["seat"], "measurement": E.measured(q), "jorts_pk": keys["jorts_pk"], "jorts_height": keys["jorts_height"], "refusals": {}}
             for tag, issued, status, revoke in [("expired", None, None, None), ("revoked", now - 3 * 3600, "UpToDate", True),
                                                 ("out-of-date", now - 2 * 3600, "OutOfDate", False)]:
                 if issued:
@@ -102,7 +107,7 @@ def run(E, a):
             b = vm.event("identity_exited", 60, identity="e2e-b/0")
             out.update(registration_signature=reg.get("signature"), tx=reg.get("tx"), attestation=att,
                        not_run={"why": b.get("why"), "action": b.get("action")})
-            out["ok"] = bool(att and att["pk_is_seats"] and att["link_key_is_seats"] and att["measurement"] == R["measurement"]
+            out["ok"] = bool(att and att["pk_is_seats"] and att["link_key_is_seats"] and E.measured(att) == R["measurement"] and att["measurement_version"] == 3
                              and all(any("attestation refused" in l for l in r["program_log"]) for r in out["refusals"].values())
                              and "names no identity" in b.get("why", "") and "not started again" in b.get("action", ""))
             return out
@@ -158,7 +163,7 @@ def run(E, a):
 
             E.case("main", main_case)
 
-        # --- Another machine shape: another measurement, refused by the consumer ---------------
+        # --- Another machine shape: the image on another platform, refused by the consumer -------
         if on("measurement"):
             def measurement():
                 vm, _ = E.boot_seat("s2", shape=E.OTHER_SHAPE, port=E.HOST_PORT + 1)
@@ -172,18 +177,18 @@ def run(E, a):
                 def use_other(tag, n):
                     rc, out = E.sol(tag, "consumer", "use-attested", "--nonce", str(n), check=False)
                     # The consumer's refusal: by the name `pqtlsn-sol` gives its code (`... (the example
-                    # consumer <id>) failed: MEASUREMENT: ...`, code 13 = 10 + Refusal::Measurement), or
-                    # by the bare code where it names none (`error 13`, `custom program error: 0xd`).
+                    # consumer <id>) failed: PLATFORM: ...`, code 14 = 10 + Refusal::Platform), or by
+                    # the bare code where it names none (`error 14`, `custom program error: 0xe`).
                     named = re.search(r"\(the example consumer [^)]*\) failed: ([A-Z_]+):", out)
                     if named:
                         return rc, out, named.group(1)
                     code = re.search(r"(?:custom program error: (0x[0-9a-f]+))|(?:error (\d+))", out)
                     return rc, out, None if not code else f"Custom({int(code.group(1), 16) if code.group(1) else int(code.group(2))})"
 
-                refused_by_measurement = lambda why: why in ("MEASUREMENT", "Custom(13)")  # noqa: E731
+                refused_by_platform = lambda why: why in ("PLATFORM", "Custom(14)")  # noqa: E731
 
                 def set_policy(tag, ms):
-                    E.sol(f"consumer-set-attested-{tag}", "consumer", "set-attested", "--root", "test", *[x for m in ms for x in ("--measurement", m)])
+                    E.sol(f"consumer-set-attested-{tag}", "consumer", "set-attested", "--root", "test", *E.policy_args(ms))
 
                 rc2, use, code = use_other("use-other", n_other)
                 # The host answers in another seat's place: a request names the first seat, and what
@@ -194,24 +199,24 @@ def run(E, a):
                 plog = os.path.join(E.W, "logs", "prover-impostor.out")
                 said = os.path.exists(plog) and "another link key than the seat" in open(plog, errors="replace").read()
                 # A firmware roll, as the guide's procedure has it: the consumer's authority adds the
-                # new measurement beside the published one in one transaction (SetAttested) and the
+                # new platform beside the published one in one transaction (SetAttested) and the
                 # answer it refused is taken; on disclosure day it drops it again, and a fresh answer
                 # from the same seat is refused. The policy ends as it began.
                 # Anyone else's SetAttested is refused (the prover's key is not the upgrade authority).
                 rc_bad, _ = E.sol("consumer-set-attested-not-authority", "consumer", "set-attested", "--root", "test",
-                                  "--measurement", R["measurement_other_shape"], keypair="prover", check=False)
+                                  *E.policy_args([R["measurement"], R["measurement_other_shape"]]), keypair="prover", check=False)
                 set_policy("roll-add", [R["measurement"], R["measurement_other_shape"]])
                 rc_add, use_add, _ = use_other("use-other-after-add", n_other)
                 req4, rc4, _, _ = E.session("other-shape-2", seat, E.HOST_PORT + 1, next_nonce())
                 set_policy("roll-drop", [R["measurement"]])
                 rc_drop, use_drop, code_drop = use_other("use-other-after-drop", nonce[0])
                 vm.stop()
-                roll = {"not_authority_refused": rc_bad != 0, "added_then_used": rc_add == 0, "dropped_then_refused": rc_drop != 0 and refused_by_measurement(code_drop),
+                roll = {"not_authority_refused": rc_bad != 0, "added_then_used": rc_add == 0, "dropped_then_refused": rc_drop != 0 and refused_by_platform(code_drop),
                         "after_drop": code_drop or use_drop[-300:]}
-                return {"roll": roll, "seat": seat, "measurement": q["measurement"], "request_state": E.STATES.get(E.request_state(req)), "consumer_exit": rc2,
+                return {"roll": roll, "seat": seat, "measurement": E.measured(q), "request_state": E.STATES.get(E.request_state(req)), "consumer_exit": rc2,
                         "consumer_error": code or use[-400:],
                         "impostor": {"request": req3, "prover_exit": rc3, "state": E.STATES.get(st3, st3), "prover_names_the_link_key": said},
-                        "ok": q["measurement"] == R["measurement_other_shape"] and rc2 != 0 and refused_by_measurement(code) and rc3 != 0 and st3 not in (2, 3, 4) and said
+                        "ok": E.measured(q) == R["measurement_other_shape"] and rc2 != 0 and refused_by_platform(code) and rc3 != 0 and st3 not in (2, 3, 4) and said
                               and rc4 == 0 and roll["not_authority_refused"] and roll["added_then_used"] and roll["dropped_then_refused"]}
 
             E.case("measurement", measurement)
@@ -277,7 +282,7 @@ def run(E, a):
             E.case("lastleaf", lastleaf)
 
         # --- Two identities in one TD (the image's two deployments, `e2e` on one port, `e2e-b` on
-        # another): both register (one measurement, two seats, two keys), both serve; then `e2e-b`
+        # another): both register (one image and platform, two seats, two keys), both serve; then `e2e-b`
         # crashes (the test platform aborts its first process 30 s after it registered) and later
         # spends its key (a budget of one endorsement), and each time the supervisor starts a
         # successor with a fresh key and seat while `e2e` serves on, the same process throughout.
@@ -297,11 +302,11 @@ def run(E, a):
                 vms.append(vm)
                 gen = lambda g: (lambda e: e.get("generation") == g)  # noqa: E731
                 A, B = "e2e/0", "e2e-b/0"
-                keys = {i: vm.event("keys", 240, gen(1), identity=i) for i in (A, B)}
+                keys = {i: vm.keys(240, gen(1), identity=i) for i in (A, B)}
                 seats = {i: vm.event("seat", 240, gen(1), identity=i)["seat"] for i in (A, B)}
                 regd = {i: vm.event("registered", 240, gen(1), identity=i) for i in (A, B)}
                 atts = {i: E.check_attestation(seats[i], keys[i]) for i in (A, B)}
-                out = {"seats": seats, "measurements": {i: (atts[i] or {}).get("measurement") for i in (A, B)},
+                out = {"seats": seats, "measurements": {i: atts[i] and E.measured(atts[i]) for i in (A, B)},
                        "keys_are_each_seats_own": all(atts[i] and atts[i]["pk_is_seats"] and atts[i]["link_key_is_seats"] for i in (A, B))}
                 # A serves while B's first process crashes (30 s after its registration) and its
                 # successor starts (20 s later).
@@ -328,12 +333,12 @@ def run(E, a):
                 a_exits = [e for e in vm.events() if e.get("ev") == "identity_exited" and e.get("identity") == A]
                 a_gens = sorted({e.get("generation") for e in vm.events() if e.get("identity") == A and e.get("generation") is not None})
                 image = next((e for e in vm.events() if e.get("ev") == "image"), {})
-                b3_att = E.check_attestation(b3_seat, vm.event("keys", 5, gen(3), identity=B))
+                b3_att = E.check_attestation(b3_seat, vm.keys(5, gen(3), identity=B))
                 vm.stop()
                 out.update(a_generations=a_gens, a_exits=len(a_exits), image={k: image.get(k) for k in ("deployments", "pool_sessions", "pool_mib", "mem_total_mib", "pool_fits")},
-                           b3_measurement=(b3_att or {}).get("measurement"))
+                           b3_measurement=b3_att and E.measured(b3_att))
                 released = lambda rc, st: rc == 0 and st in (3, 4)  # noqa: E731
-                out["ok"] = (out["keys_are_each_seats_own"] and set(out["measurements"].values()) == {R["measurement"]} and seats[A] != seats[B]
+                out["ok"] = (out["keys_are_each_seats_own"] and all(m == R["measurement"] for m in out["measurements"].values()) and seats[A] != seats[B]
                              and released(rc_a1, st_a1) and "crashed (signal 6)" in crash.get("why", "") and b2_seat not in seats.values()
                              and released(rc_b2, st_b2) and "last endorsement" in spent.get("why", "") and b3_seat not in (b2_seat, *seats.values())
                              and released(rc_a2, st_a2) and released(rc_b3, st_b3) and a_gens == [1] and not a_exits
@@ -352,7 +357,7 @@ def run(E, a):
                 port = E.HOST_PORT + 6
                 vm, _ = E.boot_seat("retire", port=port)
                 vms.append(vm)
-                keys = vm.event("keys", 240)
+                keys = vm.keys(240)
                 seat = vm.event("seat", 240)["seat"]
                 vm.event("registered", 180)
                 req, rc, st, _ = E.session("retire", seat, port, next_nonce())
@@ -386,7 +391,7 @@ def run(E, a):
                 host = {"e2e": E.host_entry(endpoint, owner=R["other-owner"])}
                 vm, _ = E.boot_seat("outside", port=port, test_td=(td, regs), host=host)
                 vms.append(vm)
-                keys = vm.event("keys", 240)
+                keys = vm.keys(240)
                 seat = vm.event("seat", 240)
                 hi = vm.event("host_input", 5)
                 ask = vm.event("register_outside", 120)
@@ -409,11 +414,11 @@ def run(E, a):
                                     "valid_until": att2["valid_until"]},
                         "ok": hi.get("owner_key_in_the_seat") == "no" and "outside" in first.get("by", "") and bool(att1) and att1["pk_is_seats"]
                               and att2["quote_slot"] > att1["quote_slot"] and att2["valid_until"] >= att1["valid_until"]
-                              and att2["measurement"] == R["measurement"]}
+                              and E.measured(att2) == R["measurement"]}
 
             E.case("outside", outside)
 
-        # --- The image: what a host changes around it does not attest as the published measurement
+        # --- The image: what a host changes around it does not attest as the published image
         def not_the_published(name, expect_pcr12, **boot):
             def run():
                 vm, _ = E.boot_seat(name, port=E.HOST_PORT + 2, **boot)
@@ -421,7 +426,7 @@ def run(E, a):
                 out = {"published_measurement": R["measurement"]}
                 try:
                     q = vm.event("quote", 240)
-                    out["measurement"] = q["measurement"]
+                    out["measurement"] = E.measured(q)
                 except Exception as e:  # the test platform refused to quote: nothing attests at all
                     out["no_quote"] = str(e)[-300:]
                 pcrs = vm.pcrs()
@@ -429,8 +434,9 @@ def run(E, a):
                 out["pcr12_zero"] = pcrs.get(12) == "0" * 96
                 vm.stop()
                 # What the real firmware and systemd-stub measured: the host's addition is in PCR 12
-                # (in a TD: RTMR2), and the measurement, if there is one, is not the published one.
-                out["ok"] = out.get("measurement") != R["measurement"] and (not expect_pcr12 or (12 in pcrs and not out["pcr12_zero"]))
+                # (in a TD: RTMR2, part of the image), and the image, if there is a quote, is not the
+                # published one.
+                out["ok"] = (out.get("measurement") or {}).get("image") != R["measurement"]["image"] and (not expect_pcr12 or (12 in pcrs and not out["pcr12_zero"]))
                 return out
             E.case(name, run)
 
@@ -453,7 +459,7 @@ def run(E, a):
                 vms.append(vm)
                 seat = vm.event("seat", 240)["seat"]
                 refused = vm.event("register_refused", 120)
-                att = E.check_attestation(seat, vm.event("keys", 5))
+                att = E.check_attestation(seat, vm.keys(5))
                 vm.stop()
                 return {"seat": seat, "refusal": refused.get("error", "")[-400:], "attestation": att, "ok": att is None}
             E.case("debug", debug)
@@ -629,7 +635,7 @@ def run(E, a):
                 s1["vm"].stop()
                 vm, _ = E.boot_seat("s1-again")
                 vms.append(vm)
-                keys = vm.event("keys", 240)
+                keys = vm.keys(240)
                 seat = vm.event("seat", 120)["seat"]
                 vm.event("registered", 180)
                 vm.stop()
