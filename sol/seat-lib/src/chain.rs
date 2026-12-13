@@ -5754,10 +5754,13 @@ mod tests {
         assert_eq!((owed, pass.forgotten), (vec![requests[1], requests[3]], 2));
         assert_eq!(kept(&journal), vec![lock_of[1], lock_of[3], lock_of[4]]);
         let path = ReleaseJournal::path_in(&dir, &SEAT);
-        let text = std::fs::read_to_string(&path).unwrap();
+        let text = journal.read_text().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), text.len() as u64, "the rewritten file is at path");
         assert_eq!(parse_journal_locks(&text, &chain.cluster.program_id), vec![lock_of[1], lock_of[3], lock_of[4]], "the file is what is kept");
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&path).unwrap().permissions()) & 0o777, 0o600);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        assert_eq!(pqtlsn_private_file::others_may_read(&path).unwrap(), None);
         let three = pass.owed.into_iter().find(|(p, _)| p.endorsement.request == requests[3]).unwrap();
         release_pending(&three.0, &*chain, &*chain, Duration::from_millis(1)).unwrap();
         drop(three);
@@ -5773,6 +5776,7 @@ mod tests {
         assert!(journal.entries().is_empty());
         // A journal reopened after the passes reads back as kept, and takes new lines.
         drop((journal, seat));
+        assert_eq!(parse_journal_locks(&std::fs::read_to_string(&path).unwrap(), &chain.cluster.program_id), Vec::<[u8; 32]>::new());
         let journal = ReleaseJournal::open(&path, &chain.cluster.program_id, &SEAT).unwrap();
         assert!(journal.entries().is_empty());
         drop(journal);

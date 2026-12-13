@@ -123,13 +123,22 @@ jobs:
         working-directory: sol
         run: |
           cargo test --locked -p pqtlsn-sol-seat --lib -- release_key:: chain::tests::the_release_journal_forgets_what_can_no_longer_be_released
-      # LiteSVM, the sol client's test dependency, links OpenSSL (its secp256r1 precompile), which
-      # openssl-sys finds through the runner's vcpkg on MSVC.
+      # LiteSVM, the sol client's test dependency, pulls in `agave-precompiles` with
+      # `openssl/vendored`; on Windows, `openssl-src` invokes Git Bash's MSYS2 perl which lacks
+      # core modules. Build OpenSSL via vcpkg (matching Rust's dynamic /MD CRT) and point
+      # `openssl-sys` directly at it with `OPENSSL_NO_VENDOR=1`, `OPENSSL_DIR` and `OPENSSL_STATIC=1`.
       - name: OpenSSL (vcpkg)
         if: ${{ !cancelled() }}
         run: |
           vcpkg install openssl:x64-windows-static-md
-          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          dir="$VCPKG_INSTALLATION_ROOT\\installed\\x64-windows-static-md"
+          test -f "$dir\\lib\\libssl.lib" -a -f "$dir\\lib\\libcrypto.lib" -a -f "$dir\\include\\openssl\\opensslv.h"
+          {
+            echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT"
+            echo "OPENSSL_NO_VENDOR=1"
+            echo "OPENSSL_STATIC=1"
+            echo "OPENSSL_DIR=$dir"
+          } >> "$GITHUB_ENV"
       - name: pqtlsn-sol status (a daemon's PID, --on-change) and the profile directory
         if: ${{ !cancelled() }}
         working-directory: sol

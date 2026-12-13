@@ -12,7 +12,7 @@ use pqtlsn_mpc::error::{MpcError, Result};
 use pqtlsn_sol_wire::jorts;
 use pqtlsn_sol_wire::release::Endorsement;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -81,7 +81,11 @@ impl LeafJournal {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
         file.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "Jorts journal: held by another process"))?;
-        let text = std::fs::read_to_string(path)?;
+        // Read through the locked handle itself: on Windows, `LockFileEx` is mandatory per handle,
+        // so opening `path` a second time (`fs::read_to_string`) fails with `ERROR_LOCK_VIOLATION`
+        // (33), and reading the handle directly avoids any path-swap between lock and read.
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
         let header = format!("key {key}");
         let mut lines = text.lines().filter(|l| !l.is_empty());
         match lines.next() {
@@ -259,6 +263,19 @@ impl ReleaseJournal {
     #[must_use]
     pub fn path_in(dir: &Path, seat: &[u8; 32]) -> std::path::PathBuf {
         dir.join(format!("releases-{}.journal", hex(&seat[..16])))
+    }
+
+    /// Read the journal's current on-disk contents through the locked handle itself (on Windows,
+    /// `fs::read_to_string` on a second handle fails with `ERROR_LOCK_VIOLATION` while the lock is
+    /// held).
+    #[cfg(test)]
+    pub(crate) fn read_text(&self) -> std::io::Result<String> {
+        use std::io::{Seek, SeekFrom};
+        let mut st = self.state.lock().map_err(|_| std::io::Error::other("release journal"))?;
+        st.0.file.seek(SeekFrom::Start(0))?;
+        let mut text = String::new();
+        st.0.file.read_to_string(&mut text)?;
+        Ok(text)
     }
 }
 
@@ -592,6 +609,7 @@ mod tests {
         assert!(seat.endorse(&b).is_err(), "another lock, after the restart");
         assert_eq!(seat.endorse(&a).unwrap(), sa);
         assert_eq!(verify(&pk, &end(3, 1), &seat.endorse(&end(3, 1)).unwrap()), Some(2));
+        drop(seat);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -719,6 +737,7 @@ mod tests {
         };
         let sig = seat.rotate(&rotation).unwrap();
         assert_eq!(jorts::verify(&Keccak256, &seat.public_key(), jorts::SEAT_HEIGHT, &rotation.digest(&Keccak256), &sig), Some(65_535));
+        drop(seat);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -760,6 +779,7 @@ mod tests {
         assert!(seat.rotate(&pqtlsn_sol_wire::ix::Rotation { new_expiry: 100, ..rotation }).is_err(), "another rotation");
         assert!(seat.endorse(&end(2, 2)).is_err(), "an endorsement after the rotation");
         assert_eq!(seat.remaining(), 0);
+        drop(seat);
         let _ = std::fs::remove_file(&path);
     }
 
