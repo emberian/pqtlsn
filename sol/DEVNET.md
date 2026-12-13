@@ -18,13 +18,13 @@ on 2026-12-12 between 21:01 and 21:03 UTC. `solana program dump` of each matched
 
 | | address | built from | SHA-256 of the `.so` | size | rent held |
 |---|---|---|---|---:|---:|
-| sol-pqtlsn | [`aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS`](https://explorer.solana.com/address/aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS?cluster=devnet) | `1b44a7f` | `7f3e1e3f570d930c81007e6289d80dee0c7547471c31b6d148c5bac9b89a6b06` | 425,152 B | 1.095211875 SOL |
-| example consumer | [`2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX`](https://explorer.solana.com/address/2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX?cluster=devnet) | `1b44a7f` | `1baf29bc385e4420b81e89095cfc30a22e92035f339ec36a9425db40af546f62` | 56,328 B | 0.145490075 SOL |
-| registry sentry | [`BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL`](https://explorer.solana.com/address/BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL?cluster=devnet) | `1b44a7f` | `51dd05387c429e5ea761ffa386ea5dfe5bf1a294e4ac86a9eb6ffe5899cc14dc` | 75,752 B | 0.195506875 SOL |
-| conditional payments (escrow) | [`FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd`](https://explorer.solana.com/address/FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd?cluster=devnet) | `1b44a7f` | `e13d68448bf67c6c3e7799ceb958faec024d68649ee569e2847b617d4297ec0b` | 67,264 B | 0.173650275 SOL |
-| lockfile attestation | [`sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW`](https://explorer.solana.com/address/sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW?cluster=devnet) | `1b44a7f` | `990c9cd44b6e4de221b55f2e093b93bcfec82803b646e0a714fcc9c1dad4d272` | 134,936 B | 0.347905675 SOL |
-| feeds | [`Ci2pzq771cjfYVp9QH4SxPQ4k989FRW3yxZJH3sQ88z1`](https://explorer.solana.com/address/Ci2pzq771cjfYVp9QH4SxPQ4k989FRW3yxZJH3sQ88z1?cluster=devnet) | `1b44a7f` | `698981623cbb015f25c8b58c49833a51c87fe4a0b5605c99f1859e5c1e4b8ffd` | 124,784 B | 0.321764275 SOL |
-| DREGG (devnet test) mint | [`BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB`](https://explorer.solana.com/address/BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB?cluster=devnet) | | Token-2022, 6 decimals, 1,000,000 supply, no mint or freeze authority, metadata pointer disabled | | |
+| sol-pqtlsn | [`FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb`](https://explorer.solana.com/address/FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb?cluster=devnet) | `1b44a7f` | `7f3e1e3f570d930c81007e6289d80dee0c7547471c31b6d148c5bac9b89a6b06` | 425,152 B | 1.095211875 SOL |
+| example consumer | [`F2CWb17RGdiMa4DTZxk7LbbNwBh9Zjhza6fMWzXcCsib`](https://explorer.solana.com/address/F2CWb17RGdiMa4DTZxk7LbbNwBh9Zjhza6fMWzXcCsib?cluster=devnet) | `1b44a7f` | `1baf29bc385e4420b81e89095cfc30a22e92035f339ec36a9425db40af546f62` | 56,328 B | 0.145490075 SOL |
+| registry sentry | [`9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P`](https://explorer.solana.com/address/9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P?cluster=devnet) | `1b44a7f` | `51dd05387c429e5ea761ffa386ea5dfe5bf1a294e4ac86a9eb6ffe5899cc14dc` | 75,752 B | 0.195506875 SOL |
+| conditional payments (escrow) | [`33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT`](https://explorer.solana.com/address/33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT?cluster=devnet) | `1b44a7f` | `e13d68448bf67c6c3e7799ceb958faec024d68649ee569e2847b617d4297ec0b` | 67,264 B | 0.173650275 SOL |
+| lockfile attestation | [`3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX`](https://explorer.solana.com/address/3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX?cluster=devnet) | `1b44a7f` | `990c9cd44b6e4de221b55f2e093b93bcfec82803b646e0a714fcc9c1dad4d272` | 134,936 B | 0.347905675 SOL |
+| feeds | [`EcXhGRQNn24QzLj7tNti3jnps5S1x3pqB7bAeDTQY9zV`](https://explorer.solana.com/address/EcXhGRQNn24QzLj7tNti3jnps5S1x3pqB7bAeDTQY9zV?cluster=devnet) | `1b44a7f` | `698981623cbb015f25c8b58c49833a51c87fe4a0b5605c99f1859e5c1e4b8ffd` | 124,784 B | 0.321764275 SOL |
+| DREGG (devnet test) mint | [`3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca`](https://explorer.solana.com/address/3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca?cluster=devnet) | | Token-2022, 6 decimals, mint authority held by the drip `FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG`, no freeze authority, metadata pointer and update authority disabled | | |
 
 | program | deployed by | transaction |
 |---|---|---|
@@ -40,8 +40,8 @@ at one fixed path (`/home/build/pqtlsn-lanes/deploy2/src`) so builds of two comm
 Agave v4.0.2's `cargo-build-sbf` (the release and SHA-256 CI pins; platform-tools v1.53, rustc 1.89.0):
 
 ```sh
-export SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP
-export SOL_PQTLSN_BASE_PROGRAM=aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS   # the apps' base program; from the
+export SOL_PQTLSN_DREGG_MINT=3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP
+export SOL_PQTLSN_BASE_PROGRAM=FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb   # the apps' base program; from the
                                                                            # commit that names it, its default
 for d in program consumer sentry escrow lockfile feeds/program; do
   (cd sol/$d && cargo-build-sbf --arch v3 --sbf-out-dir OUT -- --ignore-rust-version --locked); done
