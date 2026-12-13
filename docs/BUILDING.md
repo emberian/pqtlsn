@@ -103,7 +103,7 @@ seen by the seat).
 [`sol/DEVNET.md`](../sol/DEVNET.md) for the ids in force, the commit they were built from, every run made there
 with its transactions, and how devnet differs from the local validator. Do not pin an id, and keep nothing there.
 
-As of 2026-12-12, built from `1b44a7f` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
+As of 2026-12-13, built from `4b7a520` (`sol/DEVNET.md` has the hashes and the escrow, lockfile attestation and
 feeds programs deployed beside these):
 
 | | address |
@@ -113,7 +113,7 @@ feeds programs deployed beside these):
 | registry sentry | `9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P` |
 | DREGG (devnet test) mint, Token-2022 | `3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs` at `2.31.77.40:47910` (TCP) |
 
 The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
 stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address). It

@@ -1,6 +1,6 @@
 # The devnet soak, read-only, for `pqtlsn-sol status` (docs/OPERATING.md). No keypair: it signs nothing.
 # Run: pqtlsn-sol --profiles sol/ops/devnet-soak.toml status
-# The ids are the deployment of 2026-12-12 21:01 UTC (sol/DEVNET.md); a redeploy changes them.
+# The ids are the deployment of 2026-12-13 03:01 UTC (sol/DEVNET.md); a redeploy changes them.
 default = "devnet"
 
 [devnet]
@@ -15,11 +15,11 @@ builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
 base = "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb"
 
 [devnet.seats.bb2]
-account = "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY"
+account = "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs"
 tcp = "2.31.77.40:47910"
 
 [devnet.seats.persvati]
-account = "CSaxBwJ4TQWAuqUk4fZ4PgUGCoTTdmNcdtzr8Uw9RNND"
+account = "DHqPouMbvRGCRBxnqp6yAJTqrz4hoWbxZGpbkvvQSzMn"
 tcp = "192.168.50.120:47920"
 
 [devnet.status]

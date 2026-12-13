@@ -23,7 +23,7 @@ const RPC = "https://api.devnet.solana.com/";
 
 // A released, settled and closed devnet request (sol/DEVNET.md, a stranger's self request, 2026-12-11):
 // its response is opened from its transactions alone.
-const CLOSED = { request: "7YbdQ6nV8CcWacV2heAK4VW92bJcMqgEamPCt4y7r1nA", tape: "devnet-7YbdQ6nV.json", body: '"unixtime":1797094418', seat: "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL" };
+const CLOSED = { request: "4pwjoHAwtqCt2J1cNhDP5srBiU79uqLy1q3eHbyFfHkc", tape: "devnet-4pwjoHAw.json", body: '"unixtime":1797131325', seat: "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs" };
 
 const idle = () => document.body.dataset.done === "1";
 
@@ -192,7 +192,7 @@ test("the same request with one ciphertext byte changed in its Write fails its t
 
 // A sentry reading's request (crates.io's document for anyhow 1.0.93): the checksum the sentry
 // stored is in the response decrypted from the chain. Cargo's own index gives the same checksum.
-const ANYHOW = { request: "8KrRydcJuQzMUH1kpMe3d5XtnufiESp7n8ARgxmHCiK2", tape: "devnet-8KrRydcJ.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
+const ANYHOW = { request: "HtMCoXaME78Hbje5Wu8BSce4ZbthKwSbqHxNuvVVy53r", tape: "devnet-HtMCoXaM.json", checksum: "4c95c10ba0b00a02636238b814946408b1322d5ac4760326e6fb8ec956d85775" };
 
 test("a sentry reading's request opens to crates.io's document holding the checksum the sentry stored", { skip: NO_PW || noTape(ANYHOW.tape), timeout: 300000 }, async () => {
   const { text, errors, unrecorded, done } = await open(`request/${ANYHOW.request}`, ANYHOW.tape);
@@ -229,7 +229,7 @@ test("the devnet sentry's artifacts decode: checksums, a yank, the seat each rea
 // A pool request served by the devnet prover (sol/DEVNET.md), settled and closed: its
 // query is read from its CreateRequest and the program's extractor (wasm) answers it on the bytes
 // decrypted here.
-const POOL = { request: "GQXbEW5idd1paZeB3Bv9AH5P4fRoPujQhxXX3PRofrZj", tape: "devnet-GQXbEW5i.json" };
+const POOL = { request: "CBDX1fJWex2UEQFbqcn1jXwnc4MZvrXgbtfAJRLyE5ae", tape: "devnet-CBDX1fJW.json" };
 const WASM_BUILT = existsSync(new URL("../pqtlsn_extract.wasm", import.meta.url));
 if (!WASM_BUILT && process.env.PQTLSN_NO_SKIP) throw new Error("PQTLSN_NO_SKIP: explorer/pqtlsn_extract.wasm not built (seat/build.sh)");
 
@@ -242,14 +242,14 @@ test("a closed request's query is answered by the program's own extractor on the
     assert.match(text, /serverapi\.kraken\.com/);
     assert.match(text, /the JSON number at \/result\/unixtime/);
     assert.match(text, /✓ is the template digest the request names/);
-    assert.match(text, /server's Datequery 0.*1797094501 \(JSON number\)✓ stands/);
-    assert.ok(text.includes('"unixtime":1797094501'));
-    // Settlement, from the Settle transaction's token balances: 324.1875 out of the escrow = 104.55 + 102.1 + 5% of 206.65,
-    // and the prover's bond of 107.205 back to it.
-    assert.match(text, /the request's escrow\w+−324\.1875 DREGG/);
-    assert.match(text, /the prover\w+\+211\.755 DREGG/);
-    assert.match(text, /the seat's owner4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo\+102\.1 DREGG/);
-    assert.match(text, /the builders\w+\+10\.3325 DREGG/);
+    assert.match(text, /server's Datequery 0.*1797131478 \(JSON number\)✓ stands/);
+    assert.ok(text.includes('"unixtime":1797131478'));
+    // Settlement, from the Settle transaction's token balances: 286.23 out of the escrow = 92.2 + 90.2 + 5% of 182.4,
+    // and the prover's bond of 94.71 back to it.
+    assert.match(text, /the request's escrow\w+−286\.23 DREGG/);
+    assert.match(text, /the prover\w+\+186\.91 DREGG/);
+    assert.match(text, /the seat's owner4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo\+90\.2 DREGG/);
+    assert.match(text, /the builders\w+\+9\.12 DREGG/);
   } finally {
     await done();
   }

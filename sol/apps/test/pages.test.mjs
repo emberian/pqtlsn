@@ -34,7 +34,7 @@ const RPC = "https://api.devnet.solana.com";
 // The devnet attestation of sol/DEVNET.md ("A lockfile attestation, filled by a keeper and then
 // flagged"): subject 9JNNrMfs…, 12 crates.io entries, log 0.4.10 yanked, time 0.3.36 with an advisory.
 const SUBJECT = "9JNNrMfsoYrPS7sKfH1zHfbXfm57BKiP6gqvYH5gxXWz";
-const ATTESTATION = "BYDMR2owjHQtiJepexptHHbhEC8UeU8wjzzW7cTUzvj6";
+const ATTESTATION = "Dce1qwyP2UPvPmhzdzbAmyo5BAqJPKhcNLwyTuFLeBTC";
 
 let site, server, base;
 async function up() {
@@ -136,7 +136,7 @@ test("watchtower: the devnet attestation, every reader check made in the browser
     assert.match(t, /ADVISORY time 0\.3\.36: GHSA-r6v5-fh4h-64xc/);
     assert.match(t, /the crates\.io sentry this site knows/);
     assert.match(t, /OSV: \d+ of 12 entries read, \d+ with an advisory/);
-    assert.equal((t.match(/✓ ALaZ…fLUL read this checksum · first/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum (its first reading; log 0.4.10 has a later one too)");
+    assert.equal((t.match(/✓ 2YTP…pwCs read this checksum · first/g) || []).length, 12, "each of the 12 entries read by the bb2 seat with the lockfile's checksum (its first reading; log 0.4.10 has a later one too)");
     const n = Object.values(calls).reduce((a, b) => a + b, 0);
     // The page's reads, and one for the cluster's slot time (getRecentPerformanceSamples).
     assert.ok(n <= 10, `at most 10 RPC calls for a 12-entry attestation, made ${n}: ${JSON.stringify(calls)}`);
@@ -165,7 +165,7 @@ test("watchtower: one changed byte of a posted checksum fails the digest and tha
     const t = await allText(page, `#att-${ATTESTATION}`);
     assert.match(t, /✗ Failed here: digest differs\./, "the verdict names the failed check");
     assert.match(t, /✗ recomputed here, and it differs from the stored one/);
-    assert.match(t, /✗ ALaZ…fLUL read 4785bdd1c96b…/);
+    assert.match(t, /✗ 2YTP…pwCs read 4785bdd1c96b…/);
   } finally { await browser.close(); }
 });
 
@@ -420,7 +420,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 
 const DEV = { sol: "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb", escrow: "33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT", sentry: "9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P",
   lockfile: "3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX", mint: "3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-  seat: "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
+  seat: "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
 const SLOT = 400_000_000;
 const addrOf = (n) => b58(new Uint8Array(32).fill(n));
