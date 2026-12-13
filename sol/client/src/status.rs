@@ -895,7 +895,8 @@ pub fn command_line(pid: u32) -> Option<String> {
         return (o.status.success() && !s.is_empty()).then_some(s);
     }
     if let Ok(b) = std::fs::read(format!("/proc/{pid}/cmdline")) {
-        return Some(String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string());
+        let s = String::from_utf8_lossy(&b).replace('\0', " ").trim().to_string();
+        return (!s.is_empty()).then_some(s);
     }
     if std::path::Path::new("/proc/self").exists() {
         return None;
@@ -1353,7 +1354,17 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let mut child = sleeper();
         let pid = child.id();
-        let cmd = command_line(pid).unwrap_or_else(|| panic!("no command line for the running {pid}"));
+        // On Linux, `Command::spawn` returns once `begin_new_exec` closes the O_CLOEXEC error
+        // pipe, before `create_elf_tables` populates `/proc/{pid}/cmdline`; wait briefly for
+        // the new image's argv to appear.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let cmd = loop {
+            if let Some(cmd) = command_line(pid) {
+                break cmd;
+            }
+            assert!(std::time::Instant::now() < deadline, "no command line for the running {pid}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         assert!(cmd.contains("61"), "{cmd}");
         let pid_file = d.join("seat.pid");
         std::fs::write(&pid_file, format!("{pid}\n")).unwrap();
