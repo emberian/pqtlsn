@@ -104,7 +104,7 @@ fn a_feeds_keeper_finds_its_topics_sponsorships() {
     assert_eq!(pqtlsn_sol_client::feeds::sponsorships_of(&ctx.chain, &feeds, &unique()).unwrap(), Vec::<Address>::new());
 }
 
-/// Audit [F-05]: a malicious submitter (or seat owner) enables Token-2022 `MemoTransfer`
+/// A malicious submitter (or seat owner) enables Token-2022 `MemoTransfer`
 /// (`RequiredMemoTransfers`, extension 8) on its ATA after `Commit` to block `Reopen` and `Settle`.
 /// Without changing on-chain program bytes, `finish::reopen_as` and `finish::settle_as` detect the
 /// memo-gated ATA, create (or reuse) a clean 165-byte deterministic auxiliary Token-2022 account

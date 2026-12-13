@@ -1381,7 +1381,7 @@ mod tests {
         assert!(Tried { back_at: Some(500), ..t(0, now) }.again(1, 0), "reopened: at once");
     }
 
-    /// F-02: consecutive `"request busy"` / `"busy"` contention refusals apply capped exponential
+    /// Consecutive `"request busy"` / `"busy"` contention refusals apply capped exponential
     /// backoff bounded by the request's deadline and never burn `MAX_ATTEMPTS` to permanently
     /// abandon an unexpired open request.
     #[test]

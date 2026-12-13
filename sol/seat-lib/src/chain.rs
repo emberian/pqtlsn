@@ -3764,7 +3764,7 @@ mod tests {
         assert!(ChainView::slot(&view(&[&down])).is_err() && ChainView::account(&view(&[&down]), &[2; 32]).is_err());
     }
 
-    /// F-03: `frame()` and `Conn::exchange()` bound HTTP response heads (`MAX_RPC_HEAD`) and
+    /// `frame()` and `Conn::exchange()` bound HTTP response heads (`MAX_RPC_HEAD`) and
     /// bodies (`MAX_RPC_BODY`) across `Content-Length`, chunked transfer encoding, and endless
     /// headers so a streaming rogue RPC cannot OOM a swapless TDX guest.
     #[test]
@@ -3977,7 +3977,7 @@ mod tests {
         assert_eq!(token22.len(), 32);
         assert_eq!(base58(&token22), "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
-        // Pretty-printed / whitespace-formatted JSON-RPC replies (F-06).
+        // Pretty-printed / whitespace-formatted JSON-RPC replies.
         let owner = [0x11; 32];
         let other_owner = [0x22; 32];
         let genesis = [0x33; 32];
@@ -4019,7 +4019,7 @@ mod tests {
         assert_eq!(Endpoint::parse_owned_by(&wrong_enc, &owner), Err(MpcError::Malformed("validator RPC account data")));
     }
 
-    /// F-07: `Book::endorsed` prunes entries whose `commit_by <= finalized` so long-lived seats do
+    /// `Book::endorsed` prunes entries whose `commit_by <= finalized` so long-lived seats do
     /// not accumulate unbounded stale endorsements.
     #[test]
     fn book_endorsed_prunes_expired_entries() {
