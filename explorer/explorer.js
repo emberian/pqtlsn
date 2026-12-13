@@ -6,7 +6,7 @@ import { Layouts, STATEMENT_TABLES, hex, b58decode, b58encode, ascii, eq, isZero
 import { keccak256 } from "./crypto.js";
 import { extractor } from "./extract.js";
 import { Rpc, programInstructions, slotWords } from "./rpc.js";
-import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, unreleasedEvents, requestEvents } from "./history.js";
+import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, programLogs, unreleasedEvents, requestEvents } from "./history.js";
 import { findAll, chainOutcome, SUITES } from "./tls.js";
 import { CLUSTERS, PROGRAMS, chosenRpc, saveRpc, firstEndpoint, endpointWords, endpointLabel } from "./clusters.js";
 import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
@@ -359,7 +359,7 @@ async function viewActivity(out, show, alive, before = null) {
       return h("div", {}, d.name, ix.inner ? h("span", { class: "dim" }, " (by another program)") : "",
         roles.request ? [" ", link(`request/${roles.request}`, roles.request.slice(0, 8) + "…", "addr")] : "",
         seats.map((a) => [" seat ", link(`seat/${a}`, a.slice(0, 8) + "…", "addr")]));
-    }), ...requestEvents(tx.meta?.logMessages, L).map((e) => h("div", { class: "dim" }, eventLine(e))));
+    }), ...requestEvents(programLogs(tx, P()), L).map((e) => h("div", { class: "dim" }, eventLine(e))));
   }
 }
 
@@ -410,7 +410,7 @@ async function viewTx(out, sig) {
       ...ixFields(d),
     ]));
   }
-  const evs = requestEvents(tx.meta?.logMessages, L);
+  const evs = requestEvents(programLogs(tx, P()), L);
   if (evs.length) out.append(h("h3", {}, "request events"), ...evs.map((e) => h("p", {}, eventLine(e))));
   out.append(h("h3", {}, "log"), h("pre", {}, (tx.meta?.logMessages || []).join("\n")));
 }
