@@ -1,31 +1,40 @@
 /-!
 # `PqTlsn.ConciseGarbledRam` — Zero-expansion Concise Garbled RAM over `ChaCha20` `SATS_0`
 
-Formal mechanization of the core algebraic, semantic, soundness, and communication-complexity
-invariants of `crates/pqtlsn-mpc/src/gram.rs`:
+Spec-level models of the algebra, semantics, MAC soundness and communication accounting behind
+`crates/pqtlsn-mpc/src/gram.rs`. This file does **not** model `gram.rs` itself: no theorem here
+quantifies over the Rust code, its wire formats, or its transcripts, and no refinement from the
+Rust data structures to the models below is proved. What is modelled, precisely:
 
-1. **Zero-Expansion `SATS_0` Encoding (`sats0_chacha_share_is_concise_gram_encoding`):**
-   When `C_tls = M_plain ^^^ (K_P ^^^ K_N)` under `ChaCha20-Poly1305` `SATS_0` keystream shares,
-   `(C_tls ^^^ K_P) ^^^ K_N = M_plain`, so Prover's masked words `M_P = C_tls ^^^ K_P` and Notary's
-   mask words `K_N` already form a zero-expansion Concise Garbled RAM encoding (`0` upfront
-   wire-label blowup). Also proves two-sided PRF unmasking (`concise_table_unmask_eq`) and 2-party
-   DPF unit-vector inner product recovery (`dpf_inner_product_eq_table`).
-2. **Adaptive RAM Observational Equivalence (`concise_gram_overlay_read_write_correct`):**
-   Across any `Q`-step adaptive RAM program (reads, writes, and conditional writes whose future
-   addresses and values depend arbitrarily on prior read outputs), the zero-expansion `SATS_0`
-   initial table plus last-write-wins ephemeral write overlay is observationally identical to
-   `IdealRam`. Also proves right-to-left deduplication of sorted `Garbled Merge` runs preserves
-   every address lookup (`sorted_overlay_dedup_preserves_lookup`).
-3. **`triGRAM` Active Label-MAC Soundness (`trigram_mac_forgery_bound`):**
-   Proves the `triGRAM` doubly-authenticated wire invariant across Free-XOR, Authenticated Buffer,
-   Authenticated Join, and the 2-Join AND gate identity, then proves that any fixed forgery
-   attempting to flip a revealed control bit forces the unique hidden MAC key `mu = X1 ^^^ X1'`,
-   passing for **exactly `1`** out of `2^lam` uniform keys (`2^-lambda` forgery probability).
-4. **Sublinear Communication Bound (`sublinear_comm_bound`):**
-   Proves `2 * M + c * Q * logN * lam < lam * M + Q * logN * logN * lam` (`Concise GRAM` vs
-   `epiGRAM`) and `c * Q * logN * lam < 2 * M + c * Q * logN * lam` (zero-copy `SATS_0` handoff),
-   including exact `64x` initial memory reduction at `lam = 128` and concrete instantiation for
-   `N = 65536, Q = 16, logN = 16, lam = 128`.
+1. **Share algebra (`sats0_chacha_share_is_concise_gram_encoding`, `concise_table_unmask_eq`,
+   `dpf_inner_product_eq_table`):** XOR identities over `BitVec 64` words. When
+   `C_tls = M_plain ^^^ (K_P ^^^ K_N)`, the words `(C_tls ^^^ K_P, K_N)` are XOR shares of
+   `M_plain`; two-sided masked unmasking recovers a queried word. `dpf_inner_product_eq_table`
+   takes DPF correctness (`t0 j ^^ t1 j = decide (j = idx)` for all `j`) as a **hypothesis**: it
+   is the XOR fold of the two local inner products, not a proof that the DPF construction is
+   correct. The GGM tree is modelled only one level at a time, by item 5.
+2. **Plaintext overlay semantics (`concise_gram_overlay_read_write_correct`,
+   `sorted_overlay_dedup_preserves_lookup`, `epochOverlayLookup_eq_overlayLookup`):**
+   "observational equivalence" here is functional equality of a *plaintext* model: a newest-first
+   list overlay (no PRF masks) over the share table yields the same read trace and final state as
+   `IdealRam` for every adaptive program. `epochOverlayLookup_eq_overlayLookup` refines a leveled
+   max-epoch scan (as in Rust `WriteOverlay::lookup`) to the newest-first list lookup under any
+   rearrangement/compaction that neither fabricates valid entries nor drops an address's highest-epoch
+   valid write. The deduplication lemma speaks about a separate sorted-run model and takes run
+   contiguity (`AddrContiguous`, i.e. the output of the Batcher sort) as a **hypothesis**; the
+   Batcher sort itself is unproven.
+3. **`triGRAM` wire invariant and bit-flip MAC bound (`trigram_mac_forgery_bound`):** the
+   doubly-authenticated wire invariant is preserved by Free-XOR, an honest Buffer + Join (honest
+   correction, identical pads) and the 2-Join AND identity; a fixed forgery that flips a revealed
+   control bit passes for exactly one of the `2^lam` MAC keys.
+4. **Communication accounting (`sublinear_comm_bound`, `concise_init_64x_smaller_than_epigram`):**
+   closed-form bit counts `2 * M + c * Q * logN * lam` vs `lam * M + Q * logN * logN * lam`, with
+   the exact `64x` initial-table ratio at `lam = 128`. The model has no per-hop PRF/unmasking term.
+5. **One GGM level of the authenticated DPF key generation
+   (`cw_open_hides_index_and_onpath_seed`):** the values a level opens, `(cw, tcw_l, tcw_r)`, are
+   a bijective image (together with the peer's kept on-path seed) of the peer's on-path children,
+   for either index bit; information-theoretic, one level, under the modelling assumptions stated
+   on the theorem.
 -/
 
 namespace PqTlsn.ConciseGarbledRam
@@ -130,7 +139,8 @@ theorem xorList_map_if_eq {α : Type} [DecidableEq α] (table : α → BitVec 64
       exact xorList_map_if_eq table idx xs hnd_xs hmem_xs
 
 /-- 2-party DPF unit-vector inner product recovery: if `t0 j ^^ t1 j = decide (j = idx)` for all
-`j : Fin N`, then XORing the two parties' local inner products with `table` recovers `table idx`. -/
+`j : Fin N`, then XORing the two parties' local inner products with `table` recovers `table idx`.
+DPF correctness (`hdpf`) is a hypothesis; this is the XOR fold, not a model of key generation. -/
 theorem dpf_inner_product_eq_table {N : Nat}
     (table : Fin N → BitVec 64) (t0 t1 : Fin N → Bool) (idx : Fin N)
     (hdpf : ∀ j : Fin N, (t0 j ^^ t1 j) = decide (j = idx)) :
@@ -462,6 +472,229 @@ theorem sorted_overlay_dedup_preserves_lookup {N : Nat}
           · simp [h12]
         · simp [hte]
 
+/-! ### Leveled max-epoch overlay lookup refinement (`WriteOverlay::lookup` ↔ `overlayLookup`) -/
+
+/-- One epoch-stamped overlay entry mirroring `OverlayEntry` in `gram.rs`. -/
+structure EpochEntry (N : Nat) where
+  valid : Bool
+  addr : Fin N
+  epoch : Nat
+  val : BitVec 64
+
+/-- Stateful max-epoch scan mirroring Rust `WriteOverlay::lookup`: tracks the matching valid entry
+with the strictly largest epoch (`best = some (ep, v)` or `none`). -/
+def epochScan {N : Nat} (target : Fin N) :
+    Option (Nat × BitVec 64) → List (EpochEntry N) → Option (Nat × BitVec 64)
+  | best, [] => best
+  | best, e :: rest =>
+    let best' :=
+      if e.valid && decide (e.addr = target) then
+        match best with
+        | none => some (e.epoch, e.val)
+        | some (bep, _) => if bep < e.epoch then some (e.epoch, e.val) else best
+      else best
+    epochScan target best' rest
+
+/-- Leveled max-epoch lookup over `levels` (mirrors `WriteOverlay::lookup` scanning all levels). -/
+def epochOverlayLookup {N : Nat} (target : Fin N) (levels : List (List (EpochEntry N))) :
+    Option (BitVec 64) :=
+  (epochScan target none levels.flatten).map Prod.snd
+
+/-- Chronological newest-first invariant: every entry has a strictly larger epoch than all
+entries appearing later in the log. -/
+def StrictlyDescEpochs {N : Nat} : List (EpochEntry N) → Prop
+  | [] => True
+  | e :: rest => (∀ x ∈ rest, x.epoch < e.epoch) ∧ StrictlyDescEpochs rest
+
+theorem epochScan_none_of_no_hit {N : Nat} (target : Fin N) (best : Option (Nat × BitVec 64)) :
+    ∀ l : List (EpochEntry N),
+      (∀ e ∈ l, (e.valid && decide (e.addr = target)) = false) →
+      epochScan target best l = best
+  | [], _ => rfl
+  | e :: rest, h => by
+    have he := h e List.mem_cons_self
+    simp only [epochScan, he, Bool.false_eq_true, ↓reduceIte]
+    exact epochScan_none_of_no_hit target best rest (fun x hx => h x (List.mem_cons_of_mem e hx))
+
+theorem epochScan_ge_bound {N : Nat} (target : Fin N) (bep : Nat) (bval : BitVec 64) :
+    ∀ l : List (EpochEntry N),
+      (∀ e ∈ l, e.valid = true → e.addr = target → e.epoch ≤ bep) →
+      epochScan target (some (bep, bval)) l = some (bep, bval)
+  | [], _ => rfl
+  | e :: rest, h => by
+    have hrest := fun x hx => h x (List.mem_cons_of_mem e hx)
+    simp only [epochScan]
+    by_cases hhit : (e.valid && decide (e.addr = target)) = true
+    · simp only [hhit, ↓reduceIte]
+      have ⟨hv, ha⟩ := Bool.and_eq_true_iff.mp hhit
+      have hle : e.epoch ≤ bep := h e List.mem_cons_self hv (of_decide_eq_true ha)
+      have hnotlt : ¬ (bep < e.epoch) := Nat.not_lt.mpr hle
+      simp only [hnotlt, ↓reduceIte]
+      exact epochScan_ge_bound target bep bval rest hrest
+    · simp only [hhit]
+      exact epochScan_ge_bound target bep bval rest hrest
+
+theorem epochScan_hits_max {N : Nat} (target : Fin N) (emax : EpochEntry N)
+    (hv : emax.valid = true) (ha : emax.addr = target) :
+    ∀ (l : List (EpochEntry N)) (best : Option (Nat × BitVec 64)),
+      emax ∈ l →
+      (∀ b, best = some b → b.1 < emax.epoch) →
+      (∀ x ∈ l, x.valid = true → x.addr = target → x.epoch ≤ emax.epoch) →
+      (∀ x ∈ l, x.valid = true → x.addr = target → x.epoch = emax.epoch → x.val = emax.val) →
+      epochScan target best l = some (emax.epoch, emax.val)
+  | [], _, hmem, _, _, _ => by cases hmem
+  | e :: rest, best, hmem, hbest, hle, huniq => by
+    have hle_rest : ∀ x ∈ rest, x.valid = true → x.addr = target → x.epoch ≤ emax.epoch :=
+      fun x hx => hle x (List.mem_cons_of_mem e hx)
+    have huniq_rest : ∀ x ∈ rest, x.valid = true → x.addr = target → x.epoch = emax.epoch → x.val = emax.val :=
+      fun x hx => huniq x (List.mem_cons_of_mem e hx)
+    simp only [epochScan]
+    by_cases hhit : (e.valid && decide (e.addr = target)) = true
+    · simp only [hhit, ↓reduceIte]
+      have ⟨hev, hea⟩ := Bool.and_eq_true_iff.mp hhit
+      have hea' : e.addr = target := of_decide_eq_true hea
+      have hele : e.epoch ≤ emax.epoch := hle e List.mem_cons_self hev hea'
+      by_cases heq : e.epoch = emax.epoch
+      · have hval : e.val = emax.val := huniq e List.mem_cons_self hev hea' heq
+        cases best with
+        | none =>
+          rw [heq, hval]
+          exact epochScan_ge_bound target emax.epoch emax.val rest hle_rest
+        | some b =>
+          have hlt : b.1 < emax.epoch := hbest b rfl
+          rw [heq, hval]
+          simp only [hlt, ↓reduceIte]
+          exact epochScan_ge_bound target emax.epoch emax.val rest hle_rest
+      · have helt : e.epoch < emax.epoch := Nat.lt_of_le_of_ne hele heq
+        have hmem_rest : emax ∈ rest := by
+          cases hmem with
+          | head => exact absurd rfl heq
+          | tail _ hm => exact hm
+        have hbest' : ∀ b, (match best with
+            | none => some (e.epoch, e.val)
+            | some (bep, _) => if bep < e.epoch then some (e.epoch, e.val) else best) = some b →
+            b.1 < emax.epoch := by
+          intro b hb
+          cases best with
+          | none =>
+            injection hb with hbe
+            rw [← hbe]
+            exact helt
+          | some prev =>
+            dsimp only at hb
+            by_cases hcmp : prev.1 < e.epoch
+            · simp only [hcmp, ↓reduceIte] at hb
+              injection hb with hbe
+              rw [← hbe]
+              exact helt
+            · simp only [hcmp, ↓reduceIte] at hb
+              injection hb with hbe
+              rw [← hbe]
+              exact hbest prev rfl
+        exact epochScan_hits_max target emax hv ha rest _ hmem_rest hbest' hle_rest huniq_rest
+    · simp only [hhit]
+      have hne : e ≠ emax := by
+        intro heq
+        subst heq
+        simp [hv, ha] at hhit
+      have hmem_rest : emax ∈ rest := by
+        cases hmem with
+        | head => exact absurd rfl hne
+        | tail _ hm => exact hm
+      exact epochScan_hits_max target emax hv ha rest best hmem_rest hbest hle_rest huniq_rest
+
+theorem overlayLookup_none_of_no_hit {N : Nat} (target : Fin N) :
+    ∀ log : List (EpochEntry N),
+      (∀ e ∈ log, (e.valid && decide (e.addr = target)) = false) →
+      overlayLookup target (log.map fun e => (e.valid, e.addr, e.val)) = none
+  | [], _ => rfl
+  | e :: rest, h => by
+    have he := h e List.mem_cons_self
+    simp only [List.map_cons, overlayLookup, he, Bool.false_eq_true, ↓reduceIte]
+    exact overlayLookup_none_of_no_hit target rest (fun x hx => h x (List.mem_cons_of_mem e hx))
+
+theorem overlayLookup_find_max {N : Nat} (target : Fin N) :
+    ∀ log : List (EpochEntry N), StrictlyDescEpochs log →
+      (overlayLookup target (log.map fun e => (e.valid, e.addr, e.val)) = none ∧
+        ∀ e ∈ log, (e.valid && decide (e.addr = target)) = false) ∨
+      ∃ emax ∈ log,
+        emax.valid = true ∧ emax.addr = target ∧
+        overlayLookup target (log.map fun e => (e.valid, e.addr, e.val)) = some emax.val ∧
+        (∀ x ∈ log, x.valid = true → x.addr = target → x.epoch ≤ emax.epoch) ∧
+        (∀ x ∈ log, x.valid = true → x.addr = target → x.epoch = emax.epoch → x.val = emax.val)
+  | [], _ => Or.inl ⟨rfl, fun _ h => by cases h⟩
+  | e :: rest, ⟨hgt, hdesc⟩ => by
+    by_cases hhit : (e.valid && decide (e.addr = target)) = true
+    · right
+      have ⟨hev, hea⟩ := Bool.and_eq_true_iff.mp hhit
+      have hea' : e.addr = target := of_decide_eq_true hea
+      refine ⟨e, List.mem_cons_self, hev, hea', ?_, ?_, ?_⟩
+      · simp only [List.map_cons, overlayLookup, hhit, ↓reduceIte]
+      · intro x hx _ _
+        cases hx with
+        | head => exact Nat.le_refl _
+        | tail _ hxr => exact Nat.le_of_lt (hgt x hxr)
+      · intro x hx _ _ heq
+        cases hx with
+        | head => rfl
+        | tail _ hxr => exact absurd heq (Nat.ne_of_lt (hgt x hxr))
+    · have hih := overlayLookup_find_max target rest hdesc
+      rcases hih with ⟨hnone, hnohit⟩ | ⟨emax, hmem, hv, ha, hlook, hle, huniq⟩
+      · left
+        refine ⟨?_, ?_⟩
+        · simp only [List.map_cons, overlayLookup, hhit, Bool.false_eq_true, ↓reduceIte, hnone]
+        · intro x hx
+          cases hx with
+          | head => exact Bool.eq_false_iff.mpr hhit
+          | tail _ hxr => exact hnohit x hxr
+      · right
+        refine ⟨emax, List.mem_cons_of_mem e hmem, hv, ha, ?_, ?_, ?_⟩
+        · simp only [List.map_cons, overlayLookup, hhit, Bool.false_eq_true, ↓reduceIte, hlook]
+        · intro x hx hxv hxa
+          cases hx with
+          | head => simp [hxv, hxa] at hhit
+          | tail _ hxr => exact hle x hxr hxv hxa
+        · intro x hx hxv hxa heq
+          cases hx with
+          | head => simp [hxv, hxa] at hhit
+          | tail _ hxr => exact huniq x hxr hxv hxa heq
+
+/-- **Leveled max-epoch overlay lookup refinement (`WriteOverlay::lookup` ↔ `overlayLookup`).**
+For any newest-first chronological write log `log` (`StrictlyDescEpochs log`) and any leveled
+rearrangement/compaction `levels` that neither fabricates valid entries (`hsub`) nor drops any
+address's maximum-epoch valid write (`hkeep`), scanning all levels for the maximum-epoch valid hit
+(`epochOverlayLookup`, mirroring Rust `WriteOverlay::lookup`) returns the exact same `Option (BitVec 64)`
+as the flat newest-first `overlayLookup` modelled in `concise_gram_overlay_read_write_correct`. -/
+theorem epochOverlayLookup_eq_overlayLookup {N : Nat}
+    (log : List (EpochEntry N)) (levels : List (List (EpochEntry N)))
+    (hdesc : StrictlyDescEpochs log)
+    (hsub : ∀ e ∈ levels.flatten, e.valid = true → e ∈ log)
+    (hkeep : ∀ e ∈ log, e.valid = true →
+      (∀ x ∈ log, x.valid = true → x.addr = e.addr → x.epoch ≤ e.epoch) →
+      e ∈ levels.flatten)
+    (target : Fin N) :
+    epochOverlayLookup target levels =
+      overlayLookup target (log.map fun e => (e.valid, e.addr, e.val)) := by
+  unfold epochOverlayLookup
+  rcases overlayLookup_find_max target log hdesc with ⟨hnone, hnohit⟩ | ⟨emax, hmem, hv, ha, hlook, hle, huniq⟩
+  · rw [hnone]
+    have hno : ∀ e ∈ levels.flatten, (e.valid && decide (e.addr = target)) = false := by
+      intro e he
+      cases hve : e.valid with
+      | false => rfl
+      | true => simpa [hve] using hnohit e (hsub e he hve)
+    rw [epochScan_none_of_no_hit target none levels.flatten hno]
+    rfl
+  · rw [hlook]
+    have hmem_flat : emax ∈ levels.flatten :=
+      hkeep emax hmem hv (fun x hx hxv hxa => hle x hx hxv (ha ▸ hxa))
+    have hscan := epochScan_hits_max target emax hv ha levels.flatten none hmem_flat
+      (fun _ h => by cases h)
+      (fun x hx hxv hxa => hle x (hsub x hx hxv) hxv hxa)
+      (fun x hx hxv hxa heq => huniq x (hsub x hx hxv) hxv hxa heq)
+    rw [hscan]
+    rfl
+
 /-! ## 3. `triGRAM` Doubly-Authenticated Wires & Active Label-MAC Forgery Bound (`2^-lambda`) -/
 
 /-- `triGRAM` §7.2 doubly-authenticated wire shares (`lam`-bit key & MAC, 1-bit value share). -/
@@ -634,26 +867,23 @@ def trigramForgeryKeyCount (lam : Nat) (x1 : BitVec lam) (x : Bool) (x1' : BitVe
 over the uniform keyspace of `2^lam` MAC keys, **exactly 1** key accepts any fixed bit-flip
 forgery `(x1', !x)`, yielding exact forgery probability `1 / 2^lam = 2^-lambda`. -/
 theorem trigram_mac_forgery_bound (lam : Nat) (x1 : BitVec lam) (x : Bool) (x1' : BitVec lam) :
-    trigramForgeryKeyCount lam x1 x x1' = 1 ∧
-    trigramForgeryKeyCount lam x1 x x1' * (2 ^ lam) = 2 ^ lam := by
+    trigramForgeryKeyCount lam x1 x x1' = 1 := by
   let target : Fin (2 ^ lam) := ⟨(x1 ^^^ x1').toNat, (x1 ^^^ x1').isLt⟩
-  have hcount : trigramForgeryKeyCount lam x1 x x1' = 1 := by
-    unfold trigramForgeryKeyCount
-    apply filter_unique_length _ target (List.finRange (2 ^ lam))
-      (List.nodup_finRange _) (List.mem_finRange target)
-    intro muIdx
-    rw [trigram_forgery_forces_unique_mu]
-    constructor
-    · intro h
-      apply Fin.ext
-      have hnat := congrArg BitVec.toNat h
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt muIdx.isLt] at hnat
-      exact hnat
-    · intro h
-      subst h
-      apply BitVec.eq_of_toNat_eq
-      rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (x1 ^^^ x1').isLt]
-  exact ⟨hcount, by rw [hcount, Nat.one_mul]⟩
+  unfold trigramForgeryKeyCount
+  apply filter_unique_length _ target (List.finRange (2 ^ lam))
+    (List.nodup_finRange _) (List.mem_finRange target)
+  intro muIdx
+  rw [trigram_forgery_forces_unique_mu]
+  constructor
+  · intro h
+    apply Fin.ext
+    have hnat := congrArg BitVec.toNat h
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt muIdx.isLt] at hnat
+    exact hnat
+  · intro h
+    subst h
+    apply BitVec.eq_of_toNat_eq
+    rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (x1 ^^^ x1').isLt]
 
 /-! ## 4. Sublinear communication bound vs `epiGRAM` (`2 * M + O(Q * log N * lam)` vs `lam * M`) -/
 
@@ -706,6 +936,183 @@ theorem sublinear_comm_bound_64k_q16 :
   · omega
   · decide
 
+/-! ## 5. One GGM level of the authenticated DPF key generation: what the opened values reveal
+
+At each level of the GGM tree in `dpf_read_concise_table`, party `b` holds the XOR over its level
+of left/right child seeds `L_b, R_b` (`lam` bits) and child control bits `tl_b, tr_b`. Off-path
+nodes are identical in both parties' trees, so these sums equal the on-path children. The parties
+input the sums as authenticated wires, evaluate the correction word under authentication and open
+**only** `(cw, tcw_l, tcw_r)`. The index bit `α` selects the kept child (`α = true`: lose = left,
+keep = right). -/
+
+/-- Seed correction word of one GGM level:
+`cw = (R0 ^^^ R1) ^^^ α * ((L0 ^^^ R0) ^^^ (L1 ^^^ R1))`, i.e. the XOR of the two lose children. -/
+def cwOpen {lam : Nat} (α : Bool) (L0 R0 L1 R1 : BitVec lam) : BitVec lam :=
+  (R0 ^^^ R1) ^^^ (if α then (L0 ^^^ R0) ^^^ (L1 ^^^ R1) else 0)
+
+/-- Left control-bit correction: `tcw_l = tl0 ^^ tl1 ^^ α ^^ 1`. -/
+def tcwL (α tl0 tl1 : Bool) : Bool := tl0 ^^ tl1 ^^ α ^^ true
+
+/-- Right control-bit correction: `tcw_r = tr0 ^^ tr1 ^^ α`. -/
+def tcwR (α tr0 tr1 : Bool) : Bool := tr0 ^^ tr1 ^^ α
+
+/-- The child seed a party keeps on the path (the next level's on-path seed). -/
+def keepSeed {lam : Nat} (α : Bool) (L R : BitVec lam) : BitVec lam := if α then R else L
+
+/-- The child seed off the path, which the correction word cancels. -/
+def loseSeed {lam : Nat} (α : Bool) (L R : BitVec lam) : BitVec lam := if α then L else R
+
+/-- One party's on-path children at one level: `(L, R, tl, tr)`. -/
+abbrev GgmChildren (lam : Nat) := BitVec lam × BitVec lam × Bool × Bool
+
+/-- `(cw, tcw_l, tcw_r, keep)`: the three opened values, paired with the peer's kept seed. -/
+abbrev GgmLevelView (lam : Nat) := BitVec lam × Bool × Bool × BitVec lam
+
+/-- Party 0's opened values `(cw, tcw_l, tcw_r)` at one level, as a function of party 1's on-path
+children `(L1, R1, tl1, tr1)` with party 0's own children `(L0, R0, tl0, tr0)` fixed, paired with
+party 1's kept seed. Party 0 does **not** see the fourth component; it is carried along so that
+the theorem below also says what the opened values leave of party 1's next on-path seed. -/
+def ggmLevelView {lam : Nat} (α : Bool) (L0 R0 : BitVec lam) (tl0 tr0 : Bool) :
+    GgmChildren lam → GgmLevelView lam
+  | (L1, R1, tl1, tr1) =>
+    (cwOpen α L0 R0 L1 R1, tcwL α tl0 tl1, tcwR α tr0 tr1, keepSeed α L1 R1)
+
+/-- Explicit inverse of `ggmLevelView α L0 R0 tl0 tr0`. -/
+def ggmLevelPreimage {lam : Nat} (α : Bool) (L0 R0 : BitVec lam) (tl0 tr0 : Bool) :
+    GgmLevelView lam → GgmChildren lam
+  | (cw, a, b, k) =>
+    if α then (cw ^^^ L0, k, a ^^ tl0, b ^^ tr0 ^^ true)
+    else (k, cw ^^^ R0, a ^^ tl0 ^^ true, b ^^ tr0)
+
+theorem bv_xor_cancel_left {w : Nat} (x y : BitVec w) : x ^^^ (x ^^^ y) = y := by
+  rw [← BitVec.xor_assoc, BitVec.xor_self, BitVec.zero_xor]
+
+theorem ggmLevelView_preimage {lam : Nat} (α : Bool) (L0 R0 : BitVec lam) (tl0 tr0 : Bool)
+    (v : GgmLevelView lam) :
+    ggmLevelView α L0 R0 tl0 tr0 (ggmLevelPreimage α L0 R0 tl0 tr0 v) = v := by
+  obtain ⟨cw, a, b, k⟩ := v
+  cases α
+  · simp only [ggmLevelPreimage, ggmLevelView, cwOpen, tcwL, tcwR, keepSeed,
+      Bool.false_eq_true, ↓reduceIte, bv_xor_zero]
+    refine Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ rfl)) <;> simp only
+    · rw [BitVec.xor_comm cw R0, bv_xor_cancel_left]
+    · cases a <;> cases tl0 <;> rfl
+    · cases b <;> cases tr0 <;> rfl
+  · simp only [ggmLevelPreimage, ggmLevelView, cwOpen, tcwL, tcwR, keepSeed, ↓reduceIte]
+    refine Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ rfl)) <;> simp only
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i _
+      simp only [BitVec.getLsbD_xor]
+      cases cw.getLsbD i <;> cases L0.getLsbD i <;> cases R0.getLsbD i <;> cases k.getLsbD i <;> rfl
+    · cases a <;> cases tl0 <;> rfl
+    · cases b <;> cases tr0 <;> rfl
+
+theorem ggmLevelPreimage_view {lam : Nat} (α : Bool) (L0 R0 : BitVec lam) (tl0 tr0 : Bool)
+    (p : GgmChildren lam) :
+    ggmLevelPreimage α L0 R0 tl0 tr0 (ggmLevelView α L0 R0 tl0 tr0 p) = p := by
+  obtain ⟨L1, R1, tl1, tr1⟩ := p
+  cases α
+  · simp only [ggmLevelPreimage, ggmLevelView, cwOpen, tcwL, tcwR, keepSeed,
+      Bool.false_eq_true, ↓reduceIte, bv_xor_zero]
+    refine Prod.ext rfl (Prod.ext ?_ (Prod.ext ?_ ?_)) <;> simp only
+    · rw [BitVec.xor_comm R0 R1, BitVec.xor_assoc, BitVec.xor_self, BitVec.xor_zero]
+    · cases tl1 <;> cases tl0 <;> rfl
+    · cases tr1 <;> cases tr0 <;> rfl
+  · simp only [ggmLevelPreimage, ggmLevelView, cwOpen, tcwL, tcwR, keepSeed, ↓reduceIte]
+    refine Prod.ext ?_ (Prod.ext rfl (Prod.ext ?_ ?_)) <;> simp only
+    · apply BitVec.eq_of_getLsbD_eq
+      intro i _
+      simp only [BitVec.getLsbD_xor]
+      cases L0.getLsbD i <;> cases R0.getLsbD i <;> cases L1.getLsbD i <;> cases R1.getLsbD i <;> rfl
+    · cases tl1 <;> cases tl0 <;> rfl
+    · cases tr1 <;> cases tr0 <;> rfl
+
+/-- **GGM correction-word hiding, one level (party 0's view).** For either index bit `α` and any
+fixed own children `(L0, R0, tl0, tr0)`, every value `v` of
+`(cw, tcw_l, tcw_r, keep1)` has exactly one preimage among party 1's on-path children
+`(L1, R1, tl1, tr1)` (the core-Lean spelling of `∃!`): the map is a bijection of
+`BitVec lam × BitVec lam × Bool × Bool` onto `BitVec lam × Bool × Bool × BitVec lam`.
+
+Consequently, if party 1's children are uniform, the triple party 0 sees is uniform with the same
+law for `α = false` and `α = true` (it carries no information on the index bit), and it is
+independent of party 1's kept seed `keep1`, which stays uniform given everything opened at this
+level. Measure-free form: `cw_open_index_hiding_bijection`.
+
+Modelling assumptions (this is one level, information-theoretic, and about the opened values
+only): (i) party 1's children are the PRG output on its on-path seed, modelled as uniform and
+independent of party 0's state (PRG security is not proved here); (ii) authenticated evaluation
+of the correction word is modelled as revealing exactly `(cw, tcw_l, tcw_r)` and nothing else
+(the security of the authenticated-wire layer, its MAC checks and abort behaviour, and of the
+other levels and the leaf stage are outside this statement); (iii) off-path nodes are identical in
+the two trees, so the level sums are the on-path children. -/
+theorem cw_open_hides_index_and_onpath_seed {lam : Nat} (α : Bool)
+    (L0 R0 : BitVec lam) (tl0 tr0 : Bool) (v : GgmLevelView lam) :
+    ∃ peer : GgmChildren lam, ggmLevelView α L0 R0 tl0 tr0 peer = v ∧
+      ∀ peer' : GgmChildren lam, ggmLevelView α L0 R0 tl0 tr0 peer' = v → peer' = peer :=
+  ⟨ggmLevelPreimage α L0 R0 tl0 tr0 v, ggmLevelView_preimage α L0 R0 tl0 tr0 v,
+    fun p hp => by rw [← hp, ggmLevelPreimage_view]⟩
+
+/-- Perfect index hiding at one level, measure-free: for any two index bits `α`, `α'` there is a
+bijection `σ` (with inverse `τ`) of party 1's on-path children carrying party 0's view under `α`
+to its view under `α'`. Hence any distribution on party 1's children invariant under `σ` (in
+particular the uniform one) induces the same view law for both index bits. -/
+theorem cw_open_index_hiding_bijection {lam : Nat} (α α' : Bool)
+    (L0 R0 : BitVec lam) (tl0 tr0 : Bool) :
+    ∃ σ τ : GgmChildren lam → GgmChildren lam,
+      (∀ p, τ (σ p) = p) ∧ (∀ p, σ (τ p) = p) ∧
+      ∀ p, ggmLevelView α' L0 R0 tl0 tr0 (σ p) = ggmLevelView α L0 R0 tl0 tr0 p :=
+  ⟨fun p => ggmLevelPreimage α' L0 R0 tl0 tr0 (ggmLevelView α L0 R0 tl0 tr0 p),
+   fun p => ggmLevelPreimage α L0 R0 tl0 tr0 (ggmLevelView α' L0 R0 tl0 tr0 p),
+   fun p => by simp only [ggmLevelView_preimage, ggmLevelPreimage_view],
+   fun p => by simp only [ggmLevelView_preimage, ggmLevelPreimage_view],
+   fun p => ggmLevelView_preimage α' L0 R0 tl0 tr0 _⟩
+
+/-- Party 1's opened values at one level as a function of party 0's on-path children, paired
+with party 0's kept seed (the roles of `ggmLevelView` swapped). -/
+def ggmLevelView1 {lam : Nat} (α : Bool) (L1 R1 : BitVec lam) (tl1 tr1 : Bool) :
+    GgmChildren lam → GgmLevelView lam
+  | (L0, R0, tl0, tr0) =>
+    (cwOpen α L0 R0 L1 R1, tcwL α tl0 tl1, tcwR α tr0 tr1, keepSeed α L0 R0)
+
+/-- The opened values are symmetric in the two parties. -/
+theorem ggmLevelView1_eq {lam : Nat} (α : Bool) (L1 R1 : BitVec lam) (tl1 tr1 : Bool)
+    (p : GgmChildren lam) :
+    ggmLevelView1 α L1 R1 tl1 tr1 p = ggmLevelView α L1 R1 tl1 tr1 p := by
+  obtain ⟨L0, R0, tl0, tr0⟩ := p
+  simp only [ggmLevelView1, ggmLevelView, tcwL, tcwR]
+  refine Prod.ext ?_ (Prod.ext ?_ (Prod.ext ?_ rfl)) <;> simp only
+  · cases α <;> simp only [cwOpen, Bool.false_eq_true, ↓reduceIte] <;>
+      apply BitVec.eq_of_getLsbD_eq <;> intro i _ <;>
+      simp only [BitVec.getLsbD_xor, bv_getLsbD_zero] <;>
+      cases L0.getLsbD i <;> cases R0.getLsbD i <;> cases L1.getLsbD i <;> cases R1.getLsbD i <;> rfl
+  · cases tl0 <;> cases tl1 <;> rfl
+  · cases tr0 <;> cases tr1 <;> rfl
+
+/-- `cw_open_hides_index_and_onpath_seed` for party 1's view of party 0's on-path children, under
+the same modelling assumptions. -/
+theorem cw_open_hides_index_and_onpath_seed_party1 {lam : Nat} (α : Bool)
+    (L1 R1 : BitVec lam) (tl1 tr1 : Bool) (v : GgmLevelView lam) :
+    ∃ peer : GgmChildren lam, ggmLevelView1 α L1 R1 tl1 tr1 peer = v ∧
+      ∀ peer' : GgmChildren lam, ggmLevelView1 α L1 R1 tl1 tr1 peer' = v → peer' = peer := by
+  simp only [ggmLevelView1_eq]
+  exact cw_open_hides_index_and_onpath_seed α L1 R1 tl1 tr1 v
+
+/-- The opened values are the right correction: `cw` is the XOR of the two lose children, the
+corrected control bits agree on the lose side and differ on the keep side (`α = true`: the left
+child is lost, so the left bits agree and the right bits differ). -/
+theorem cw_open_corrects_lose_child {lam : Nat} (α : Bool) (L0 R0 L1 R1 : BitVec lam)
+    (tl0 tr0 tl1 tr1 : Bool) :
+    loseSeed α L0 R0 ^^^ loseSeed α L1 R1 = cwOpen α L0 R0 L1 R1 ∧
+    (tl0 ^^ tl1 ^^ tcwL α tl0 tl1) = !α ∧
+    (tr0 ^^ tr1 ^^ tcwR α tr0 tr1) = α := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases α <;> simp only [loseSeed, cwOpen, Bool.false_eq_true, ↓reduceIte] <;>
+      apply BitVec.eq_of_getLsbD_eq <;> intro i _ <;>
+      simp only [BitVec.getLsbD_xor, bv_getLsbD_zero] <;>
+      cases L0.getLsbD i <;> cases R0.getLsbD i <;> cases L1.getLsbD i <;> cases R1.getLsbD i <;> rfl
+  · cases α <;> cases tl0 <;> cases tl1 <;> rfl
+  · cases α <;> cases tr0 <;> cases tr1 <;> rfl
+
 end PqTlsn.ConciseGarbledRam
 
 #print axioms PqTlsn.ConciseGarbledRam.sats0_chacha_share_is_concise_gram_encoding
@@ -713,9 +1120,15 @@ end PqTlsn.ConciseGarbledRam
 #print axioms PqTlsn.ConciseGarbledRam.dpf_inner_product_eq_table
 #print axioms PqTlsn.ConciseGarbledRam.concise_gram_overlay_read_write_correct
 #print axioms PqTlsn.ConciseGarbledRam.sorted_overlay_dedup_preserves_lookup
+#print axioms PqTlsn.ConciseGarbledRam.epochOverlayLookup_eq_overlayLookup
 #print axioms PqTlsn.ConciseGarbledRam.trigram_free_xor_invariant
 #print axioms PqTlsn.ConciseGarbledRam.trigram_buffer_join_invariant
 #print axioms PqTlsn.ConciseGarbledRam.trigram_and_identity
 #print axioms PqTlsn.ConciseGarbledRam.trigram_mac_forgery_bound
 #print axioms PqTlsn.ConciseGarbledRam.sublinear_comm_bound
 #print axioms PqTlsn.ConciseGarbledRam.sublinear_comm_bound_64k_q16
+#print axioms PqTlsn.ConciseGarbledRam.concise_init_64x_smaller_than_epigram
+#print axioms PqTlsn.ConciseGarbledRam.cw_open_hides_index_and_onpath_seed
+#print axioms PqTlsn.ConciseGarbledRam.cw_open_index_hiding_bijection
+#print axioms PqTlsn.ConciseGarbledRam.cw_open_hides_index_and_onpath_seed_party1
+#print axioms PqTlsn.ConciseGarbledRam.cw_open_corrects_lose_child

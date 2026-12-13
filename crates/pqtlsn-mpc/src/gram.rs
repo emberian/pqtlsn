@@ -9,8 +9,8 @@
 //!    before deferred decryption—or split via additive keystream shares
 //!    `K_P XOR K_N = Keystream(SATS_0)`—Prover and Notary already hold `M_P = C_tls XOR K_P` and
 //!    `K_N` satisfying `M_P[i] XOR K_N[i] = M_plain[i]` (`N` 64-bit words) with **zero**
-//!    `128 * 64 * N`-bit upfront wire-label expansion (`64x–128x` smaller initial memory than
-//!    `epiGRAM`).
+//!    `128 * 64 * N`-bit upfront wire-label expansion (raw-share mode: exactly `64x` smaller
+//!    initial memory than `epiGRAM`).
 //!    * [`ConciseSats0Gram::from_sats0_chacha`] reuses the committed ciphertext `C_tls` with
 //!      `0 B` initial table wire transmission and unmasks only the `Q` queried words via
 //!      `Artifact::ChaCha20Block`.
@@ -18,12 +18,25 @@
 //!      notary_mask_words)` slices at `2 * M` bits (`16 * N` bytes, zero wire labels) masked by
 //!      fresh OS-CSPRNG AES-128 keys and unmasks only the `Q` queried words via
 //!      `Artifact::Aes128Cipher`.
-//! 2. **Maliciously-Authenticated 2-Party GGM-DPF Oblivious Lookup (`O(log N * lambda)` per hop):**
+//! 2. **2-Party GGM-DPF Oblivious Lookup (`O(log N * lambda)` communication per hop):**
 //!    Each read at a secret `TriWire` index `idx` runs a 2-party GGM Distributed Point Function
-//!    over the concise table with a multilinear Schwartz-Zippel `VDPF` index check (`<= d / 2^128`)
-//!    and `GF(2^128)` IT-MAC payload binding under both parties' global keys (`Delta_G`, `Delta_E`),
-//!    hiding all accessed indices `i_0, ..., i_{Q-1}` from both Notary and Prover while catching any
-//!    forged share or redirected index with probability `>= 1 - (2d + 2) / 2^128`.
+//!    over the concise table. Key generation is an authenticated computation: at each tree level
+//!    both parties input their child-seed sums into a KRRW18 stage ([`Party::run_stage`]) that
+//!    computes the correction word `cw = (R_0 ^ R_1) ^ alpha * ((L_0 ^ R_0) ^ (L_1 ^ R_1))` with
+//!    128 authenticated AND gates and opens only `(cw, tcw_l, tcw_r)` under the stage's MAC checks.
+//!    No message of the key generation is masked by a value its receiver can compute, so an honest
+//!    run shows either party correction words that are pseudorandom whatever `idx` is (Lean:
+//!    `cw_open_hides_index_and_onpath_seed`). The point function is then checked against `idx` with
+//!    a multilinear polynomial in post-hoc joint coins and `GF(2^128)` IT-MAC payload binding under
+//!    both parties' global keys (`Delta_G`, `Delta_E`); the check values are compared inside a stage
+//!    that opens one equality bit, never as digests on the wire. Forging a share or redirecting the
+//!    index needs the peer's global key (`2^-128` per attempt).
+//!
+//!    What this does not give: a party that deviates from key generation (a wrong child-seed sum)
+//!    is caught unless it predicts the honest party's check values, and whether it is caught can
+//!    depend on `idx`. One deviation therefore tests one predicate of `idx` and aborts the session
+//!    when the predicate is false (selective failure). Local work per read is `O(N)`; only the
+//!    communication is sublinear.
 //! 3. **`triGRAM` Authenticated Tri-State Buffers (`ePrint 2023/455` §7.2) & Symmetric Garbled Merge
 //!    (`ePrint 2026/761`):**
 //!    Every `AuthBits` row is an exact zero-cost `triGRAM` doubly-authenticated wire
@@ -41,11 +54,11 @@
 
 use crate::abit::{pack_bits, unpack_bits, AuthBits};
 use crate::aesgcm::{aes_block, aes_key_schedule};
-use crate::circuit::{bytes_to_bits, const_bytes, Bit, Builder};
+use crate::circuit::{bits_to_bytes, bytes_to_bits, const_bytes, Bit, Builder};
 use crate::error::{cheat, Check, MpcError, Result};
-use crate::garble::{Handle, Stage};
+use crate::garble::{Handle, Output, Stage};
 use crate::party::Party;
-use crate::xorand::Artifact;
+use crate::xorand::{Artifact, Program};
 use pqtlsn_crypto::aes::Aes;
 use pqtlsn_crypto::chacha20;
 use pqtlsn_crypto::ct::{ct_eq, mask128};
@@ -65,9 +78,9 @@ pub const PROVER: usize = 0;
 pub const NOTARY: usize = 1;
 
 /// Domain tag for Concise GRAM query specifications.
-const QUERY_SPEC_DOMAIN: &[u8] = b"pqtlsn/gram/query/v1";
+const QUERY_SPEC_DOMAIN: &[u8] = b"pqtlsn/gram/query/v2";
 /// Domain tag for `Receipt`-compatible predicate attestations.
-const ATTEST_DOMAIN: &[u8] = b"pqtlsn/gram/attest/v1";
+const ATTEST_DOMAIN: &[u8] = b"pqtlsn/gram/attest/v2";
 /// Domain tag for response word-table commitments.
 const TABLE_COMMIT_DOMAIN: &[u8] = b"pqtlsn/gram/table/v1";
 
@@ -77,10 +90,15 @@ pub struct GramCommStats {
     /// Bytes sent across the wire for initial memory table encoding (`0` in zero-copy `SATS_0`
     /// ChaCha20 mode; `2 * 8 * N` in arbitrary raw-share mode).
     pub initial_table_bytes: u64,
-    /// Bytes sent across the wire during the `Q` RAM query hops (DPF + bounded-query PRF +
-    /// tri-state overlay & query logic).
+    /// This module's own account of the one-time key stage (zero-copy mode: the joint key and its
+    /// `SATS_0` commitment; raw-share mode: both AES-128 key schedules). KRRW18 stage bytes are
+    /// estimated from the gate count, not measured.
+    pub setup_bytes: u64,
+    /// This module's own account of the bytes of the `Q` RAM query hops (DPF + bounded-query PRF +
+    /// tri-state overlay & query logic). KRRW18 stage bytes are estimated from the gate count; the
+    /// measured figure is the transport's ([`crate::net::Stats`]).
     pub query_bytes: u64,
-    /// Total bytes sent across the wire (`initial_table_bytes + query_bytes`, excluding base OT).
+    /// `initial_table_bytes + setup_bytes + query_bytes` (excluding base OT and preprocessing).
     pub total_bytes: u64,
     /// Number of RAM read/write operations executed (`Q`).
     pub ram_ops: usize,
@@ -113,9 +131,9 @@ pub enum GramFault {
     ProverFlipMaskedTable,
     /// Notary flips a bit in its local table copy after commitment agreement.
     NotaryFlipMaskTable,
-    /// Prover corrupts a level-0 DPF correction word share to redirect/split the index.
+    /// Prover inputs wrong level-0 child-seed sums (both sides) to the DPF correction-word stage.
     ProverForgeDpfCw,
-    /// Notary corrupts a level-0 DPF correction word share to redirect/split the index.
+    /// Notary inputs wrong level-0 child-seed sums (both sides) to the DPF correction-word stage.
     NotaryForgeDpfCw,
     /// Prover flips a bit of its DPF output word share `y_0` before feeding it into `TriWire`s.
     ProverForgeDpfShare,
@@ -220,16 +238,34 @@ pub fn table_commitment(words: &[u64]) -> [u8; 32] {
     keccak256_parts(&[TABLE_COMMIT_DOMAIN, &(words.len() as u64).to_le_bytes(), &bytes])
 }
 
+/// What a [`ConciseSats0Gram`] table is: the public data that fixes the plaintext words a query
+/// reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableBinding {
+    /// `Keccak-256` commitment over the concise table ([`table_commitment`]).
+    pub response_commitment: [u8; 32],
+    /// `Keccak-256("pqtlsn/sats" || SATS_0)`. In zero-copy mode the computation opens it from the
+    /// joint key ([`ConciseSats0Gram::from_sats0_chacha`]); in raw-share mode it is the caller's
+    /// label and binds nothing.
+    pub sats_commitment: [u8; 32],
+    /// `true` for the zero-copy `SATS_0` ChaCha20 table, `false` for raw shares.
+    pub zero_copy: bool,
+    /// The record's ChaCha20 nonce (zero-copy mode; zero otherwise).
+    pub nonce: [u8; 12],
+    /// The ChaCha20 block counter of table word 0 (zero-copy mode; zero otherwise).
+    pub base_counter: u32,
+}
+
 /// Receipt-compatible attestation emitted by sublinear RAM query gadgets on [`ConciseSats0Gram`].
 ///
-/// The `attestation_digest` binds `response_commitment`, `sats_commitment`, `query_spec_digest`,
-/// `(steps_executed, memory_words)`, and `predicate_result` (plus any explicitly disclosed value)
-/// using `Keccak-256`, matching `pqtlsn_wire`'s statement digest convention so it can be embedded in
+/// The `attestation_digest` binds the [`TableBinding`] (response and `SATS_0` commitments, table
+/// mode, nonce and base counter), `query_spec_digest`, `(steps_executed, memory_words)`, and
+/// `predicate_result` (plus any explicitly disclosed value) using `Keccak-256`, matching
+/// `pqtlsn_wire`'s statement digest convention so it can be embedded in
 /// [`crate::session::Config::context`] or verified alongside a [`crate::Receipt`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GramPredicateAttestation {
-    pub response_commitment: [u8; 32],
-    pub sats_commitment: [u8; 32],
+    pub table: TableBinding,
     pub query_spec_digest: [u8; 32],
     pub steps_executed: u32,
     pub memory_words: u64,
@@ -242,39 +278,20 @@ impl GramPredicateAttestation {
     /// Construct and compute `attestation_digest`.
     #[must_use]
     pub fn new(
-        response_commitment: [u8; 32],
-        sats_commitment: [u8; 32],
+        table: TableBinding,
         query_spec_digest: [u8; 32],
         steps_executed: u32,
         memory_words: u64,
         predicate_result: bool,
         disclosed_value: Option<u64>,
     ) -> Self {
-        let attestation_digest = Self::compute_digest(
-            &response_commitment,
-            &sats_commitment,
-            &query_spec_digest,
-            steps_executed,
-            memory_words,
-            predicate_result,
-            disclosed_value,
-        );
-        Self {
-            response_commitment,
-            sats_commitment,
-            query_spec_digest,
-            steps_executed,
-            memory_words,
-            predicate_result,
-            disclosed_value,
-            attestation_digest,
-        }
+        let attestation_digest = Self::compute_digest(&table, &query_spec_digest, steps_executed, memory_words, predicate_result, disclosed_value);
+        Self { table, query_spec_digest, steps_executed, memory_words, predicate_result, disclosed_value, attestation_digest }
     }
 
     #[must_use]
     pub fn compute_digest(
-        response_commitment: &[u8; 32],
-        sats_commitment: &[u8; 32],
+        table: &TableBinding,
         query_spec_digest: &[u8; 32],
         steps_executed: u32,
         memory_words: u64,
@@ -285,8 +302,11 @@ impl GramPredicateAttestation {
         let val_bytes = disclosed_value.unwrap_or(0).to_le_bytes();
         keccak256_parts(&[
             ATTEST_DOMAIN,
-            response_commitment,
-            sats_commitment,
+            &table.response_commitment,
+            &table.sats_commitment,
+            &[u8::from(table.zero_copy)],
+            &table.nonce,
+            &table.base_counter.to_le_bytes(),
             query_spec_digest,
             &steps_executed.to_le_bytes(),
             &memory_words.to_le_bytes(),
@@ -299,8 +319,7 @@ impl GramPredicateAttestation {
     #[must_use]
     pub fn verify_digest(&self) -> bool {
         let want = Self::compute_digest(
-            &self.response_commitment,
-            &self.sats_commitment,
+            &self.table,
             &self.query_spec_digest,
             self.steps_executed,
             self.memory_words,
@@ -396,6 +415,9 @@ fn tri_buffer_pad(h: &GarbleHash, ctrl_key: u128, tweak: u64) -> TriWire {
 const JOIN_CORR_BYTES: usize = 33;
 /// Wire byte size of one `triGRAM` control reveal: `16 B mac + 1 B val`.
 const REVEAL_BYTES: usize = 17;
+/// Tape bytes of one authenticated AND ([`TriCtx::and`]): two control reveals and two joins. A
+/// tape of a circuit budgeted `max_ands` gates is at most `max_ands` times this.
+const TAPE_BYTES_PER_AND: usize = 2 * REVEAL_BYTES + 2 * JOIN_CORR_BYTES;
 
 /// Non-interactive 1-RTT `triGRAM` garbling / evaluation context.
 ///
@@ -520,14 +542,14 @@ impl<'a> TriCtx<'a> {
             let mut corr = l.xor(r);
             #[cfg(any(test, feature = "fault-injection"))]
             if self.fault == GramFault::NotaryCorruptTriJoin && !self.fault_fired {
-                // Corrupt both the join correction and the output share so whichever branch fires
-                // (e = 0 or e = 1) fails IT-MAC verification unconditionally.
+                // Corrupt the join correction by 1 and the output share by 2: the evaluator's share is
+                // then off by 2 (left branch active) or by 3 (right branch active), never by 0.
                 corr.mac ^= 1;
                 self.fault_fired = true;
                 self.tape.extend_from_slice(&corr.key.to_le_bytes());
                 self.tape.extend_from_slice(&corr.mac.to_le_bytes());
                 self.tape.push(corr.val & 1);
-                return Ok(TriWire { key: l.key, mac: l.mac ^ 1, val: l.val });
+                return Ok(TriWire { key: l.key, mac: l.mac ^ 2, val: l.val });
             }
             self.tape.extend_from_slice(&corr.key.to_le_bytes());
             self.tape.extend_from_slice(&corr.mac.to_le_bytes());
@@ -637,6 +659,7 @@ impl<'a> TriCtx<'a> {
 
     /// Equality against a public constant `c` (LSB-first).
     fn eq_const(&mut self, a: &[TriWire], c: u64) -> Result<TriWire> {
+        debug_assert!(a.len() <= 64);
         let cb: Vec<TriWire> = (0..a.len()).map(|i| self.constant(((c >> i) & 1) == 1)).collect();
         self.eq_word(a, &cb)
     }
@@ -646,13 +669,10 @@ impl<'a> TriCtx<'a> {
         assert_eq!(a.len(), b.len());
         let mut borrow = self.constant(false);
         for (&ai, &bi) in a.iter().zip(b) {
-            // next_borrow = (!ai & bi) ^ ((!ai ^ bi) & borrow)
-            //             = borrow ^ ((!ai ^ borrow) & (bi ^ borrow)) ... wait:
-            // Standard borrow: d = ai ^ bi; borrow_out = borrow ^ (d & (bi ^ borrow))?
-            // Check: if ai == bi (d=0), borrow_out = borrow.
-            //        if ai=0, bi=1 (d=1): borrow_out = borrow ^ (1 ^ borrow) = 1.
-            //        if ai=1, bi=0 (d=1): borrow_out = borrow ^ (0 ^ borrow) = 0.
-            // Exact with 1 AND gate per bit!
+            // With d = ai ^ bi: borrow_out = borrow ^ (d & (bi ^ borrow)).
+            //   ai == bi (d = 0): borrow_out = borrow.
+            //   ai = 0, bi = 1:   borrow_out = borrow ^ (1 ^ borrow) = 1.
+            //   ai = 1, bi = 0:   borrow_out = borrow ^ (0 ^ borrow) = 0.
             let d = self.xor(ai, bi);
             let rhs = self.xor(bi, borrow);
             let step = self.and(d, rhs)?;
@@ -661,10 +681,16 @@ impl<'a> TriCtx<'a> {
         Ok(borrow)
     }
 
+    /// Unsigned strictly-less-than against a public constant (`a < c`, LSB-first).
+    fn lt_const(&mut self, a: &[TriWire], c: u64) -> Result<TriWire> {
+        debug_assert!(a.len() <= 64);
+        let cb: Vec<TriWire> = (0..a.len()).map(|i| self.constant(((c >> i) & 1) == 1)).collect();
+        self.lt_word(a, &cb)
+    }
+
     /// Unsigned greater-or-equal against a public constant (`a >= c`, LSB-first).
     fn ge_const(&mut self, a: &[TriWire], c: u64) -> Result<TriWire> {
-        let cb: Vec<TriWire> = (0..a.len()).map(|i| self.constant(((c >> i) & 1) == 1)).collect();
-        let lt = self.lt_word(a, &cb)?;
+        let lt = self.lt_const(a, c)?;
         Ok(self.not(lt))
     }
 
@@ -699,21 +725,6 @@ impl<'a> TriCtx<'a> {
         Ok(self.add_word(a, &ones)?.0)
     }
 
-    /// Linear `GF(2^128)` multiplication by a public constant `c` (`0` AND gates, pure Free-XOR).
-    fn gf128_mul_const(&self, a: &[TriWire; 128], c: u128) -> [TriWire; 128] {
-        let mut out = [self.constant(false); 128];
-        for j in 0..128 {
-            let bj = gf128::mul(1u128 << j, c);
-            let aj = a[j];
-            for i in 0..128 {
-                if (bj >> i) & 1 == 1 {
-                    out[i] = out[i].xor(aj);
-                }
-            }
-        }
-        out
-    }
-
     /// Oblivious conditional swap of two `TriWire` slices controlled by `swap`:
     /// returns `(swap ? b : a, swap ? a : b)` using only `w` AND gates (half the naive cost!).
     fn cswap_word(&mut self, swap: TriWire, a: &[TriWire], b: &[TriWire]) -> Result<(Vec<TriWire>, Vec<TriWire>)> {
@@ -730,23 +741,85 @@ impl<'a> TriCtx<'a> {
     }
 }
 
+/// Estimated wire bytes of a KRRW18 stage (`257 bits` per AND gate + `16 B` input labels + checks).
+#[inline]
+const fn stage_est_bytes(ands: usize, party_inputs: usize) -> u64 {
+    let a = ands as u64;
+    let p = party_inputs as u64;
+    a * 32 + a.div_ceil(8) + p * 16 + p.div_ceil(4) + 96
+}
+
+/// Push `128` LSB-first bits of `v` onto `dst`.
+#[inline]
+fn push_u128_bits(dst: &mut Vec<u8>, v: u128) {
+    for i in 0..128 {
+        dst.push(((v >> i) & 1) as u8);
+    }
+}
+
+/// Reconstruct a `u128` from `128` LSB-first bit bytes.
+#[inline]
+fn bits_to_u128(bits: &[u8]) -> u128 {
+    debug_assert_eq!(bits.len(), 128);
+    let mut out = 0u128;
+    for (i, &b) in bits.iter().enumerate() {
+        out |= u128::from(b & 1) << i;
+    }
+    out
+}
+
+/// Linear `GF(2^128)` multiplication by a public constant `c` inside [`Builder`] (`0` AND gates).
+fn gf128_mul_const_bits(b: &mut Builder, a: &[Bit; 128], c: u128) -> [Bit; 128] {
+    let mut out = [Bit::ZERO; 128];
+    for j in 0..128 {
+        let bj = gf128::mul(1u128 << j, c);
+        let aj = a[j];
+        for i in 0..128 {
+            if (bj >> i) & 1 == 1 {
+                out[i] = b.xor(out[i], aj);
+            }
+        }
+    }
+    out
+}
+
+/// Tree-AND over a non-empty slice of circuit [`Bit`]s (`bits.len() - 1` AND gates).
+fn and_tree(b: &mut Builder, mut layer: Vec<Bit>) -> Bit {
+    debug_assert!(!layer.is_empty());
+    while layer.len() > 1 {
+        let mut next = Vec::with_capacity(layer.len().div_ceil(2));
+        let mut i = 0;
+        while i + 1 < layer.len() {
+            next.push(b.and(layer[i], layer[i + 1]));
+            i += 2;
+        }
+        if i < layer.len() {
+            next.push(layer[i]);
+        }
+        layer = next;
+    }
+    layer[0]
+}
+
 /// Run a non-interactive 1-RTT `triGRAM` circuit (`Notary -> Prover`) with pre-budgeted `max_ands`
-/// authenticated triples. Returns `(closure_output, tape_bytes_sent)`.
+/// authenticated triples and hard wire-length ceiling `max_tape_bytes`. Returns
+/// `(closure_output, tape_bytes_sent)` and puts any unused triples back into `party.pre.triples`.
 fn run_tri_tape<T>(
     party: &mut Party,
     hash: &GarbleHash,
     tweak: &mut u64,
     max_ands: usize,
+    max_tape_bytes: usize,
     #[cfg(any(test, feature = "fault-injection"))] fault: GramFault,
     f: impl FnOnce(&mut TriCtx<'_>) -> Result<T>,
 ) -> Result<(T, u64)> {
     party.ensure_triples(max_ands, party.triple_batch)?;
-    let triples = party.take_triples(max_ands);
+    let mut triples = party.take_triples(max_ands);
     let me = party.me();
     let delta = party.pre.delta;
-    if me == NOTARY {
-        let mut tape = Vec::with_capacity(max_ands * (2 * REVEAL_BYTES + 2 * JOIN_CORR_BYTES));
-        let out = {
+    let (out, used, moved) = if me == NOTARY {
+        let mut tape = Vec::with_capacity(max_tape_bytes);
+        let (out, used) = {
             let mut ctx = TriCtx {
                 me,
                 delta,
@@ -761,20 +834,28 @@ fn run_tri_tape<T>(
                 #[cfg(any(test, feature = "fault-injection"))]
                 fault_fired: false,
             };
-            f(&mut ctx)?
+            let out = f(&mut ctx)?;
+            (out, ctx.triple_cursor)
         };
+        debug_assert!(tape.len() <= max_tape_bytes, "tri-state tape {} exceeded budget {}", tape.len(), max_tape_bytes);
         let len = tape.len() as u64;
         party.net.send(PROVER, len.to_le_bytes().to_vec())?;
         party.net.send_chunked(PROVER, &tape)?;
-        Ok((out, len + 8))
+        (out, used, len + 8)
     } else {
         let hdr = party.net.recv(NOTARY)?;
         if hdr.len() != 8 {
             return Err(MpcError::Malformed("tri-state tape length header"));
         }
-        let len = u64::from_le_bytes(hdr.try_into().unwrap()) as usize;
+        // The length is the Notary's claim. Bound it by `max_tape_bytes` before anything is
+        // allocated or awaited for it.
+        let len = u64::from_le_bytes(hdr.try_into().unwrap());
+        if len > max_tape_bytes as u64 {
+            return Err(MpcError::Malformed("tri-state tape longer than its gate budget"));
+        }
+        let len = len as usize;
         let mut tape = party.net.recv_chunked(NOTARY, len)?;
-        let out = {
+        let (out, used) = {
             let mut ctx = TriCtx {
                 me,
                 delta,
@@ -793,10 +874,18 @@ fn run_tri_tape<T>(
             if ctx.read_pos != ctx.tape.len() {
                 return Err(MpcError::Malformed("trailing bytes in tri-state tape"));
             }
-            res
+            (res, ctx.triple_cursor)
         };
-        Ok((out, (len + 8) as u64))
+        (out, used, (len + 8) as u64)
+    };
+    let unused = max_ands - used;
+    if unused > 0 {
+        for t in 0..3 {
+            let tail = triples[t].take(unused);
+            party.pre.triples[t].append(tail);
+        }
     }
+    Ok((out, moved))
 }
 
 /// Commit `my_bits` (owned by `owner`) into `count` fresh `TriWire`s using `abit.rs` shares.
@@ -844,6 +933,9 @@ fn input_tri_bits(party: &mut Party, owner: usize, count: usize, my_bits: &[u8])
 
 /// Open `wires` to BOTH parties with mutual 128-bit IT-MAC checks (`Delta_G` checks Evaluator's
 /// keys; `Delta_E` checks Garbler's MACs; forgery probability `<= 2^-128` for either peer).
+///
+/// Separate from [`Party::open`] because `TriWire`s already hold `(key, mac, val)` directly without
+/// re-packing an [`AuthBits`] table and because tests inject `GramFault::*ForgeOutputOpening` here.
 fn open_tri_bits(party: &mut Party, wires: &[TriWire], #[cfg(any(test, feature = "fault-injection"))] fault: GramFault) -> Result<(Vec<u8>, u64)> {
     let len = wires.len();
     if len == 0 {
@@ -1084,6 +1176,7 @@ impl WriteOverlay {
     /// merge + last-write-wins compaction whenever adjacent levels collide.
     fn insert(&mut self, ctx: &mut TriCtx<'_>, idx_bits: &[TriWire], val_bits: &[TriWire], is_write: TriWire) -> Result<()> {
         let ep = self.next_epoch;
+        debug_assert!(self.epoch_bits < 64 && (ep >> self.epoch_bits) == 0, "overlay epoch overflow");
         self.next_epoch += 1;
         let epoch_wires: Vec<TriWire> = (0..self.epoch_bits).map(|b| ctx.constant(((ep >> b) & 1) == 1)).collect();
         let mut carry = vec![OverlayEntry { valid: is_write, addr: idx_bits.to_vec(), epoch: epoch_wires, val: val_bits.to_vec() }];
@@ -1203,6 +1296,18 @@ enum UnmaskMode {
     RawSharesAes { prover_rk_handles: Vec<Handle>, notary_rk_handles: Vec<Handle> },
 }
 
+/// Test-only snapshot of the exact values a party observes during one DPF lookup.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct DpfTrace {
+    hop: u64,
+    root_seed: u128,
+    level_cws: Vec<(u128, u8, u8)>,
+    cw_g: u128,
+    cw_e: u128,
+    acc_ands: usize,
+}
+
 /// Zero-expansion post-quantum Concise Garbled RAM over `N` 64-bit words.
 pub struct ConciseSats0Gram<'a> {
     party: &'a mut Party,
@@ -1212,6 +1317,8 @@ pub struct ConciseSats0Gram<'a> {
     logical_len: usize,
     /// Address width `d = log2(n_pad)` (`0` when `n_pad == 1`).
     addr_bits: usize,
+    /// Enforced upper bound on `read` + `write` operations so `WriteOverlay` epochs never truncate.
+    max_queries: usize,
     /// Commitment over the initial response table (`Keccak-256`).
     response_commitment: [u8; 32],
     /// Commitment to `SATS_0` (`Keccak-256("pqtlsn/sats" || SATS_0)`).
@@ -1226,10 +1333,19 @@ pub struct ConciseSats0Gram<'a> {
     tweak_counter: u64,
     /// Accounting of protocol bytes moved.
     initial_table_bytes: u64,
+    setup_bytes: u64,
     query_bytes: u64,
     ram_ops: usize,
     #[cfg(any(test, feature = "fault-injection"))]
     fault: GramFault,
+    #[cfg(test)]
+    last_dpf_trace: Option<DpfTrace>,
+}
+
+impl Drop for ConciseSats0Gram<'_> {
+    fn drop(&mut self) {
+        self.table.zeroize();
+    }
 }
 
 impl<'a> ConciseSats0Gram<'a> {
@@ -1238,6 +1354,9 @@ impl<'a> ConciseSats0Gram<'a> {
     /// of the `ChaCha20` traffic key (`key_P ^ key_N = SATS_0_key`).
     ///
     /// Initial table wire transmission is **`0 B`** (only a 32-byte commitment agreement check).
+    /// The one-time key stage evaluates `satsCommit_eval` (`Keccak-256("pqtlsn/sats" || key)`)
+    /// on the kept key wires, opens it to both parties, and aborts with [`Check::PublicInput`] if
+    /// it does not equal `sats_commitment`.
     pub fn from_sats0_chacha(
         party: &'a mut Party,
         c_tls: &[u64],
@@ -1270,20 +1389,37 @@ impl<'a> ConciseSats0Gram<'a> {
             return cheat(Check::PublicInput, peer);
         }
 
-        // Commit both parties' 256-bit ChaCha20 key shares into kept KRRW18 handles once.
+        // Commit both parties' 256-bit ChaCha20 key shares into kept KRRW18 handles once AND open
+        // `Keccak-256("pqtlsn/sats" || key)` (`PqTlsn.Circuit.AppStage.satsCommit_eval`) to bind
+        // the unmasking key to `sats_commitment`, with `(nonce, base_counter)` bound in `Stage.id`.
         let mut b = Builder::new();
         let kp = b.inputs(PROVER, 256);
         let kn = b.inputs(NOTARY, 256);
         let key_wires = b.xor_many(&kp, &kn);
+        let commit_bits = Program::SatsCommitKeccak256.prog().instantiate(&mut b, &key_wires);
         let st = Stage {
-            id: sha3_256_parts(&[b"pqtlsn/gram/sats0-key/v1", &party.sid, &response_commitment]),
+            id: sha3_256_parts(&[
+                b"pqtlsn/gram/sats0-key/v2",
+                &party.sid,
+                &response_commitment,
+                &sats_commitment,
+                &nonce,
+                &base_counter.to_le_bytes(),
+            ]),
             circuit: b.finish(),
             carried: vec![],
-            outputs: vec![],
+            outputs: vec![Output { bits: commit_bits, to: vec![PROVER, NOTARY] }],
             keep: key_wires,
         };
-        let my_bits: Vec<u8> = bytes_to_bits(key_share).into_iter().map(u8::from).collect();
+        let setup_bytes = stage_est_bytes(st.circuit.ands, 512) + 64;
+        let mut my_bits: Vec<u8> = bytes_to_bits(key_share).into_iter().map(u8::from).collect();
         let res = party.run_stage(&st, &my_bits)?;
+        my_bits.zeroize();
+        let opened_bits: Vec<bool> = res.outputs[0].as_ref().expect("both parties receive sats_commitment").iter().map(|&b| b == 1).collect();
+        let opened_commit = bits_to_bytes(&opened_bits);
+        if opened_commit.len() != 32 || !ct_eq(&opened_commit, &sats_commitment) {
+            return cheat(Check::PublicInput, peer);
+        }
 
         let mut table = Vec::with_capacity(n_pad);
         table.extend_from_slice(c_tls);
@@ -1294,18 +1430,23 @@ impl<'a> ConciseSats0Gram<'a> {
             table,
             logical_len,
             addr_bits,
+            max_queries,
             response_commitment,
             sats_commitment,
             unmask: UnmaskMode::Sats0ChaCha { key_handles: res.kept, nonce, base_counter },
             overlay: WriteOverlay::new(addr_bits, max_queries),
             hop_counter: 0,
             tweak_counter: 0,
-            // 0 bytes of initial memory table transfer (the 32 B commitment check is O(1) header).
+            // 0 bytes of initial memory table transfer (the 32 B commitment check & key stage are
+            // accounted in `setup_bytes`).
             initial_table_bytes: 0,
+            setup_bytes,
             query_bytes: 0,
             ram_ops: 0,
             #[cfg(any(test, feature = "fault-injection"))]
             fault: GramFault::None,
+            #[cfg(test)]
+            last_dpf_trace: None,
         })
     }
 
@@ -1387,9 +1528,11 @@ impl<'a> ConciseSats0Gram<'a> {
             outputs: vec![],
             keep,
         };
-        let my_key_bits: Vec<u8> = bytes_to_bits(&prf_key).into_iter().map(u8::from).collect();
+        let setup_bytes = stage_est_bytes(st.circuit.ands, 256);
+        let mut my_key_bits: Vec<u8> = bytes_to_bits(&prf_key).into_iter().map(u8::from).collect();
         prf_key.zeroize();
         let res = party.run_stage(&st, &my_key_bits)?;
+        my_key_bits.zeroize();
         let (prover_rk_handles, notary_rk_handles) = res.kept.split_at(1408);
 
         Ok(Self {
@@ -1397,6 +1540,7 @@ impl<'a> ConciseSats0Gram<'a> {
             table,
             logical_len,
             addr_bits,
+            max_queries,
             response_commitment,
             sats_commitment,
             unmask: UnmaskMode::RawSharesAes { prover_rk_handles: prover_rk_handles.to_vec(), notary_rk_handles: notary_rk_handles.to_vec() },
@@ -1404,10 +1548,13 @@ impl<'a> ConciseSats0Gram<'a> {
             hop_counter: 0,
             tweak_counter: 0,
             initial_table_bytes,
+            setup_bytes,
             query_bytes: 0,
             ram_ops: 0,
             #[cfg(any(test, feature = "fault-injection"))]
             fault: GramFault::None,
+            #[cfg(test)]
+            last_dpf_trace: None,
         })
     }
 
@@ -1454,13 +1601,35 @@ impl<'a> ConciseSats0Gram<'a> {
         self.sats_commitment
     }
 
+    /// Public table binding for attestations (commitments, mode, ChaCha20 nonce & counter).
+    #[must_use]
+    pub fn table_binding(&self) -> TableBinding {
+        match &self.unmask {
+            UnmaskMode::Sats0ChaCha { nonce, base_counter, .. } => TableBinding {
+                response_commitment: self.response_commitment,
+                sats_commitment: self.sats_commitment,
+                zero_copy: true,
+                nonce: *nonce,
+                base_counter: *base_counter,
+            },
+            UnmaskMode::RawSharesAes { .. } => TableBinding {
+                response_commitment: self.response_commitment,
+                sats_commitment: self.sats_commitment,
+                zero_copy: false,
+                nonce: [0u8; 12],
+                base_counter: 0,
+            },
+        }
+    }
+
     /// Current communication and scaling statistics.
     #[must_use]
     pub fn stats(&self) -> GramCommStats {
         GramCommStats {
             initial_table_bytes: self.initial_table_bytes,
+            setup_bytes: self.setup_bytes,
             query_bytes: self.query_bytes,
-            total_bytes: self.initial_table_bytes + self.query_bytes,
+            total_bytes: self.initial_table_bytes + self.setup_bytes + self.query_bytes,
             ram_ops: self.ram_ops,
             memory_words: self.logical_len,
             epigram_initial_wire_label_bytes: (LAMBDA_BITS as u64) * 8 * (self.logical_len as u64),
@@ -1469,6 +1638,7 @@ impl<'a> ConciseSats0Gram<'a> {
 
     /// Commit a private `u64` value owned by `owner` as `width` LSB-first `TriWire`s.
     pub fn input_word(&mut self, owner: usize, width: usize, val: Option<u64>) -> Result<Vec<TriWire>> {
+        debug_assert!(width <= 64);
         let bits: Vec<u8> = if self.party.me() == owner {
             let v = val.ok_or(MpcError::Protocol("owner must supply private input value"))?;
             (0..width).map(|i| ((v >> i) & 1) as u8).collect()
@@ -1511,6 +1681,7 @@ impl<'a> ConciseSats0Gram<'a> {
             &h,
             &mut self.tweak_counter,
             max_ands,
+            max_ands.saturating_mul(TAPE_BYTES_PER_AND),
             #[cfg(any(test, feature = "fault-injection"))]
             fault,
             f,
@@ -1519,18 +1690,23 @@ impl<'a> ConciseSats0Gram<'a> {
         Ok(out)
     }
 
-    /// Maliciously-authenticated 2-party GGM-DPF oblivious lookup of `self.table[idx]` at secret
-    /// `TriWire` `idx_bits` (`d = addr_bits` LSB-first bits).
+    /// Authenticated 2-party GGM-DPF oblivious lookup of `self.table[idx]` at secret KRRW18
+    /// `idx_handles` (`d = addr_bits` LSB-first handles).
     ///
     /// Security:
-    /// * Neither party learns any bit of `idx` (`CW_l` is masked by peer's active GGM seed).
-    /// * A post-DPF joint coin toss `beta_0, ..., beta_{d-1} in GF(2^128)` evaluates the
-    ///   multilinear Schwartz-Zippel polynomial `P_beta(j)` over both leaf MAC vectors `(a, b)`
-    ///   and verifies against `P_beta(idx)` computed in `TriWire`s (`<= 2d / 2^128` forgery).
-    /// * Leaf MAC vectors `(a, b)` authenticate `T[idx]` directly into `64` `TriWire`s under both
-    ///   `Delta_G` and `Delta_E` (`<= 2 / 2^128` forgery).
-    fn dpf_read_concise_table(&mut self, idx_bits: &[TriWire]) -> Result<Vec<TriWire>> {
-        assert_eq!(idx_bits.len(), self.addr_bits);
+    /// * At every tree level `l`, both parties input their child-seed XOR sums into a KRRW18 stage
+    ///   ([`Party::run_stage`]) that evaluates
+    ///   `cw = (sum_r0 ^ sum_r1) ^ alpha * ((sum_l0 ^ sum_r0) ^ (sum_l1 ^ sum_r1))` (128 ANDs)
+    ///   and opens **only** `(cw, tcw_l, tcw_r)` under MAC checks — zero peer-computable OT pads
+    ///   and zero raw leaf sums on the wire.
+    /// * Leaf payload correction words `(cw_g, cw_e)` are computed and opened in a 0-AND KRRW18
+    ///   stage (`sum_vg` and `sum_ve` are never transmitted raw).
+    /// * Post-DPF joint coins `beta_0, ..., beta_{d-1} in GF(2^128)` evaluate `P_beta(idx)` in a
+    ///   KRRW18 stage, and all 5 consistency equations (unit vector + IT-MAC payload under
+    ///   `Delta_G` and `Delta_E`) are compared inside a single KRRW18 equality stage opening ONLY
+    ///   1 bit (`all_eq`), eliminating offline dictionary probes on abort.
+    fn dpf_read_concise_table(&mut self, idx_handles: &[Handle]) -> Result<Vec<TriWire>> {
+        assert_eq!(idx_handles.len(), self.addr_bits);
         let me = self.party.me();
         let peer = 1 - me;
         let delta = self.party.pre.delta;
@@ -1543,12 +1719,14 @@ impl<'a> ConciseSats0Gram<'a> {
 
         let hop = self.hop_counter;
         let h_tree = gram_hash(&self.party.sid, b"dpf-tree", hop);
-        let h_ot = gram_hash(&self.party.sid, b"dpf-ot", hop);
         let h_pay = gram_hash(&self.party.sid, b"dpf-pay", hop);
 
-        // ---- Step 1: 2-party interactive GGM-DPF expansion (`d` levels, `O(d * lambda)` wire).
-        let mut seeds = vec![self.party.prg.next_u128() & !1];
+        // ---- Step 1: Authenticated 2-party GGM-DPF expansion (`d` KRRW18 stages, 128 ANDs/level).
+        let root_seed = self.party.prg.next_u128() & !1;
+        let mut seeds = vec![root_seed];
         let mut ctrls = vec![u8::from(me == NOTARY)];
+        #[cfg(test)]
+        let mut level_cws = Vec::with_capacity(d);
 
         for l in 0..d {
             let count = seeds.len();
@@ -1571,76 +1749,63 @@ impl<'a> ConciseSats0Gram<'a> {
                 sum_r ^= sr[j];
                 sum_tr ^= tr[j];
             }
-            let diff_d = sum_l ^ sum_r;
-            // MSB-first decision bit at tree level `l`.
-            let idx_w = idx_bits[d - 1 - l];
-            let x_me = idx_w.val & 1;
-
-            // Exact TriWire-keyed 1-of-2 OT for both cross-terms `x_0 * D_1` and `x_1 * D_0`.
-            // At Notary: `E.key = (G.key ^ x_1 * Delta_G) ^ x_0 * Delta_G`.
-            // At Prover: `G.mac = (E.mac ^ x_0 * Delta_E) ^ x_1 * Delta_E`.
-            let tw_n2p = (2 * l) as u64;
-            let tw_p2n = (2 * l + 1) as u64;
-            let (ot_send_mask, ot_ct) = if me == NOTARY {
-                let k0 = idx_w.key ^ (delta & mask128(x_me == 1));
-                let [m0, m1] = h_ot.hash_n([k0, k0 ^ delta], [tw_n2p, tw_n2p]);
-                (m0, m0 ^ m1 ^ diff_d)
-            } else {
-                let k0 = idx_w.mac ^ (delta & mask128(x_me == 1));
-                let [m0, m1] = h_ot.hash_n([k0, k0 ^ delta], [tw_p2n, tw_p2n]);
-                (m0, m0 ^ m1 ^ diff_d)
-            };
-
-            let peer_ct_bytes = if me == PROVER {
-                self.party.net.send(peer, ot_ct.to_le_bytes().to_vec())?;
-                self.party.net.recv(peer)?
-            } else {
-                let r = self.party.net.recv(peer)?;
-                self.party.net.send(peer, ot_ct.to_le_bytes().to_vec())?;
-                r
-            };
-            self.query_bytes += 32;
-            if peer_ct_bytes.len() != 16 {
-                return Err(MpcError::Malformed("DPF OT ciphertext"));
-            }
-            let peer_ct = u128::from_le_bytes(peer_ct_bytes.try_into().unwrap());
-            let ot_recv = if me == PROVER {
-                h_ot.hash(idx_w.key, tw_n2p) ^ (peer_ct & mask128(x_me == 1))
-            } else {
-                h_ot.hash(idx_w.mac, tw_p2n) ^ (peer_ct & mask128(x_me == 1))
-            };
-
-            #[allow(unused_mut)]
-            let mut cw_share = sum_r ^ (diff_d & mask128(x_me == 1)) ^ ot_send_mask ^ ot_recv;
-            let tcw_l_share = sum_tl ^ x_me ^ u8::from(me == PROVER);
-            let tcw_r_share = sum_tr ^ x_me;
 
             #[cfg(any(test, feature = "fault-injection"))]
             if l == 0 && ((me == PROVER && self.fault == GramFault::ProverForgeDpfCw) || (me == NOTARY && self.fault == GramFault::NotaryForgeDpfCw))
             {
-                cw_share ^= 0x42;
+                // Corrupt both left and right sums so `cw` is wrong regardless of `alpha`.
+                sum_l ^= 0x42;
+                sum_r ^= 0x42;
             }
 
-            let mut cw_msg = [0u8; 17];
-            cw_msg[..16].copy_from_slice(&cw_share.to_le_bytes());
-            cw_msg[16] = (tcw_l_share & 1) | ((tcw_r_share & 1) << 1);
-            let peer_cw_msg = if me == PROVER {
-                self.party.net.send(peer, cw_msg.to_vec())?;
-                self.party.net.recv(peer)?
-            } else {
-                let r = self.party.net.recv(peer)?;
-                self.party.net.send(peer, cw_msg.to_vec())?;
-                r
-            };
-            self.query_bytes += 34;
-            if peer_cw_msg.len() != 17 {
-                return Err(MpcError::Malformed("DPF correction word"));
+            // Authenticated KRRW18 correction-word evaluation:
+            // `cw = (R_0 ^ R_1) ^ alpha * ((L_0 ^ R_0) ^ (L_1 ^ R_1))`,
+            // `tcw_l = tl_0 ^ tl_1 ^ alpha ^ 1`, `tcw_r = tr_0 ^ tr_1 ^ alpha`.
+            let mut b = Builder::new();
+            let alpha = b.carried(1)[0];
+            let l0 = b.inputs(PROVER, 128);
+            let r0 = b.inputs(PROVER, 128);
+            let tl0 = b.input(PROVER);
+            let tr0 = b.input(PROVER);
+            let l1 = b.inputs(NOTARY, 128);
+            let r1 = b.inputs(NOTARY, 128);
+            let tl1 = b.input(NOTARY);
+            let tr1 = b.input(NOTARY);
+            let r_xor = b.xor_many(&r0, &r1);
+            let d0 = b.xor_many(&l0, &r0);
+            let d1 = b.xor_many(&l1, &r1);
+            let d_xor = b.xor_many(&d0, &d1);
+            let mut out_bits = Vec::with_capacity(130);
+            for i in 0..128 {
+                let g = b.and(alpha, d_xor[i]);
+                out_bits.push(b.xor(r_xor[i], g));
             }
-            let peer_cw = u128::from_le_bytes(peer_cw_msg[..16].try_into().unwrap());
-            let peer_tb = peer_cw_msg[16];
-            let cw = (cw_share ^ peer_cw) & !1;
-            let tcw_l = (tcw_l_share ^ (peer_tb & 1)) & 1;
-            let tcw_r = (tcw_r_share ^ ((peer_tb >> 1) & 1)) & 1;
+            let tl_xor = b.xor(tl0, tl1);
+            let tl_a = b.xor(tl_xor, alpha);
+            out_bits.push(b.not(tl_a));
+            let tr_xor = b.xor(tr0, tr1);
+            out_bits.push(b.xor(tr_xor, alpha));
+            let st = Stage {
+                id: sha3_256_parts(&[b"pqtlsn/gram/dpf-cw/v2", &self.party.sid, &hop.to_le_bytes(), &(l as u32).to_le_bytes()]),
+                circuit: b.finish(),
+                carried: vec![idx_handles[d - 1 - l]],
+                outputs: vec![Output { bits: out_bits, to: vec![PROVER, NOTARY] }],
+                keep: vec![],
+            };
+            self.query_bytes += stage_est_bytes(st.circuit.ands, 516);
+            let mut my_in = Vec::with_capacity(258);
+            push_u128_bits(&mut my_in, sum_l);
+            push_u128_bits(&mut my_in, sum_r);
+            my_in.push(sum_tl & 1);
+            my_in.push(sum_tr & 1);
+            let res = self.party.run_stage(&st, &my_in)?;
+            my_in.zeroize();
+            let opened = res.outputs[0].as_ref().expect("both parties receive DPF CW");
+            let cw = bits_to_u128(&opened[..128]) & !1;
+            let tcw_l = opened[128] & 1;
+            let tcw_r = opened[129] & 1;
+            #[cfg(test)]
+            level_cws.push((cw, tcw_l, tcw_r));
 
             let mut next_seeds = vec![0u128; count * 2];
             let mut next_ctrls = vec![0u8; count * 2];
@@ -1652,12 +1817,19 @@ impl<'a> ConciseSats0Gram<'a> {
                 next_seeds[2 * j + 1] = sr[j] ^ (cw & m);
                 next_ctrls[2 * j + 1] = tr[j] ^ (tcw_r & tb);
             }
+            sl.zeroize();
+            sr.zeroize();
+            tl.zeroize();
+            tr.zeroize();
+            seeds.zeroize();
+            ctrls.zeroize();
             seeds = next_seeds;
             ctrls = next_ctrls;
         }
 
         // ---- Step 2: Authenticated leaf payload correction words (`a_0^a_1 = Delta_G * e_idx`,
-        // `b_0^b_1 = Delta_E * e_idx`), 64 bytes total.
+        // `b_0^b_1 = Delta_E * e_idx`), computed in a 0-AND KRRW18 stage so neither `sum_vg` nor
+        // `sum_ve` ever appears raw on the wire.
         let mut vg = vec![0u128; n_pad];
         let mut ve = vec![0u128; n_pad];
         let (mut sum_vg, mut sum_ve) = (0u128, 0u128);
@@ -1668,61 +1840,60 @@ impl<'a> ConciseSats0Gram<'a> {
             sum_vg ^= g_v;
             sum_ve ^= e_v;
         }
-        // Prover sends `sum_vg` -> Notary computes `CW_G = sum_vg_0 ^ sum_vg_1 ^ Delta_G`.
-        // Notary sends `sum_ve` -> Prover computes `CW_E = sum_ve_0 ^ sum_ve_1 ^ Delta_E`.
-        let (cw_g, cw_e) = if me == PROVER {
-            self.party.net.send(NOTARY, sum_vg.to_le_bytes().to_vec())?;
-            let sum_ve_notary_b = self.party.net.recv(NOTARY)?;
-            if sum_ve_notary_b.len() != 16 {
-                return Err(MpcError::Malformed("DPF leaf sum"));
+        let (cw_g, cw_e) = {
+            let mut b = Builder::new();
+            let p_vg = b.inputs(PROVER, 128);
+            let p_ve_de = b.inputs(PROVER, 128);
+            let n_vg_dg = b.inputs(NOTARY, 128);
+            let n_ve = b.inputs(NOTARY, 128);
+            let mut out_bits = b.xor_many(&p_vg, &n_vg_dg);
+            out_bits.extend(b.xor_many(&p_ve_de, &n_ve));
+            let st = Stage {
+                id: sha3_256_parts(&[b"pqtlsn/gram/dpf-leaf/v2", &self.party.sid, &hop.to_le_bytes()]),
+                circuit: b.finish(),
+                carried: vec![],
+                outputs: vec![Output { bits: out_bits, to: vec![PROVER, NOTARY] }],
+                keep: vec![],
+            };
+            self.query_bytes += stage_est_bytes(st.circuit.ands, 512);
+            let mut my_in = Vec::with_capacity(256);
+            if me == PROVER {
+                push_u128_bits(&mut my_in, sum_vg);
+                push_u128_bits(&mut my_in, sum_ve ^ delta);
+            } else {
+                push_u128_bits(&mut my_in, sum_vg ^ delta);
+                push_u128_bits(&mut my_in, sum_ve);
             }
-            let sum_ve_notary = u128::from_le_bytes(sum_ve_notary_b.try_into().unwrap());
-            let cw_e = sum_ve ^ sum_ve_notary ^ delta;
-            self.party.net.send(NOTARY, cw_e.to_le_bytes().to_vec())?;
-            let cw_g_b = self.party.net.recv(NOTARY)?;
-            if cw_g_b.len() != 16 {
-                return Err(MpcError::Malformed("DPF CW_G"));
-            }
-            (u128::from_le_bytes(cw_g_b.try_into().unwrap()), cw_e)
-        } else {
-            let sum_vg_prover_b = self.party.net.recv(PROVER)?;
-            if sum_vg_prover_b.len() != 16 {
-                return Err(MpcError::Malformed("DPF leaf sum"));
-            }
-            let sum_vg_prover = u128::from_le_bytes(sum_vg_prover_b.try_into().unwrap());
-            let cw_g = sum_vg ^ sum_vg_prover ^ delta;
-            self.party.net.send(PROVER, sum_ve.to_le_bytes().to_vec())?;
-            let cw_e_b = self.party.net.recv(PROVER)?;
-            if cw_e_b.len() != 16 {
-                return Err(MpcError::Malformed("DPF CW_E"));
-            }
-            self.party.net.send(PROVER, cw_g.to_le_bytes().to_vec())?;
-            (cw_g, u128::from_le_bytes(cw_e_b.try_into().unwrap()))
+            let res = self.party.run_stage(&st, &my_in)?;
+            my_in.zeroize();
+            let opened = res.outputs[0].as_ref().expect("both parties receive leaf CWs");
+            (bits_to_u128(&opened[..128]), bits_to_u128(&opened[128..256]))
         };
-        self.query_bytes += 64;
+        seeds.zeroize();
 
         // Compute authenticated leaf vectors `a[j]` (under `Delta_G`), `b[j]` (under `Delta_E`),
         // local table word share `y_local`, and GF(2^128) IT-MAC shares `(mac_g, mac_e)`.
         let mut y_local = 0u64;
-        let mut mac_g = 0u128;
-        let mut mac_e = 0u128;
         let mut a_leaves = vec![0u128; n_pad];
         let mut b_leaves = vec![0u128; n_pad];
+        let mut table_u128 = vec![0u128; n_pad];
         for j in 0..n_pad {
             let m = mask128(ctrls[j] == 1);
-            let aj = vg[j] ^ (cw_g & m);
-            let bj = ve[j] ^ (cw_e & m);
-            a_leaves[j] = aj;
-            b_leaves[j] = bj;
+            a_leaves[j] = vg[j] ^ (cw_g & m);
+            b_leaves[j] = ve[j] ^ (cw_e & m);
             let tw = self.table[j];
+            table_u128[j] = u128::from(tw);
             if ctrls[j] == 1 {
                 y_local ^= tw;
             }
-            mac_g ^= gf128::mul(aj, u128::from(tw));
-            mac_e ^= gf128::mul(bj, u128::from(tw));
         }
+        vg.zeroize();
+        ve.zeroize();
+        let mac_g = gf128::inner_product(&a_leaves, &table_u128);
+        let mac_e = gf128::inner_product(&b_leaves, &table_u128);
+        table_u128.zeroize();
 
-        // ---- Step 3: Post-DPF joint coin toss & Multilinear Schwartz-Zippel VDPF check.
+        // ---- Step 3: Post-DPF joint coin toss & multilinear polynomial check in KRRW18.
         let coin = self.party.coin()?;
         self.query_bytes += 128;
         let mut beta_bytes = vec![0u8; 16 * d];
@@ -1740,34 +1911,51 @@ impl<'a> ConciseSats0Gram<'a> {
             }
         }
         let mut q_bits = 0u128;
-        let mut q_g = 0u128;
-        let mut q_e = 0u128;
         for j in 0..n_pad {
-            let pj = p_beta[j];
             if ctrls[j] == 1 {
-                q_bits ^= pj;
+                q_bits ^= p_beta[j];
             }
-            q_g ^= gf128::mul(a_leaves[j], pj);
-            q_e ^= gf128::mul(b_leaves[j], pj);
         }
+        let q_g = gf128::inner_product(&a_leaves, &p_beta);
+        let q_e = gf128::inner_product(&b_leaves, &p_beta);
+        ctrls.zeroize();
+        a_leaves.zeroize();
+        b_leaves.zeroize();
 
-        // Compute `acc = P_beta(idx)` inside 1-RTT `TriTape` (`d * 128` ANDs, pure Free-XOR GF128 scaling).
-        let idx_copy = idx_bits.to_vec();
-        let acc_wires: [TriWire; 128] = self.run_tri(d * 128 + 8, |ctx| {
-            let mut acc = [ctx.constant(false); 128];
-            acc[0] = ctx.constant(true);
+        // Compute `acc = P_beta(idx)` inside KRRW18 reusing `idx_handles` (`(d - 1) * 128` ANDs,
+        // pure Free-XOR GF128 scaling, zero-comm conversion back to `TriWire`s).
+        let acc_wires: [TriWire; 128] = {
+            let mut b = Builder::new();
+            let idx_w = b.carried(d);
+            let mut acc = [Bit::ZERO; 128];
+            acc[0] = Bit::ONE;
             for k in 0..d {
-                let scaled = ctx.gf128_mul_const(&acc, 1u128 ^ beta[k]);
-                let bit = idx_copy[k];
+                let scaled = gf128_mul_const_bits(&mut b, &acc, 1u128 ^ beta[k]);
+                let bit = idx_w[k];
                 for i in 0..128 {
-                    let g = ctx.and(bit, scaled[i])?;
-                    acc[i] = ctx.xor(acc[i], g);
+                    let g = b.and(bit, scaled[i]);
+                    acc[i] = b.xor(acc[i], g);
                 }
             }
-            Ok(acc)
-        })?;
+            let st = Stage {
+                id: sha3_256_parts(&[b"pqtlsn/gram/vdpf-acc/v2", &self.party.sid, &hop.to_le_bytes(), &coin]),
+                circuit: b.finish(),
+                carried: idx_handles.to_vec(),
+                outputs: vec![],
+                keep: acc.to_vec(),
+            };
+            let acc_ands = st.circuit.ands;
+            #[cfg(test)]
+            {
+                self.last_dpf_trace = Some(DpfTrace { hop, root_seed, level_cws, cw_g, cw_e, acc_ands });
+            }
+            self.query_bytes += stage_est_bytes(acc_ands, 0);
+            let res = self.party.run_stage(&st, &[])?;
+            handles_to_triwires(self.party, &res.kept).try_into().ok().expect("128 acc wires")
+        };
 
-        // ---- Step 4: Input `y_0` and `y_1` into 64 `TriWire`s and batch-verify ALL 5 equations:
+        // ---- Step 4: Input `y_0` and `y_1` into 64 `TriWire`s and verify ALL 5 equations inside
+        // one KRRW18 equality stage opening ONLY 1 bit (`all_eq`):
         // (1) `Q_G_0 ^ pack_key(acc_E) == Q_G_1 ^ pack_key(acc_G)`  (`a_0^a_1 == Delta_G * e_idx`)
         // (2) `Q_E_1 ^ pack_mac(acc_G) == Q_E_0 ^ pack_mac(acc_E)`  (`b_0^b_1 == Delta_E * e_idx`)
         // (3) `Q_0 ^ acc_E.val == Q_1 ^ acc_G.val`                   (`t_0^t_1 == e_idx`)
@@ -1795,40 +1983,47 @@ impl<'a> ConciseSats0Gram<'a> {
         let chk_tg = mac_g ^ wt_pack_key;
         let chk_te = mac_e ^ wt_pack_mac;
 
-        // Prover proves (chk_g, chk_tg, chk_q) to Notary; Notary proves (chk_e, chk_te, chk_q) to Prover.
-        let my_proof = if me == PROVER {
-            sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/p2n", &chk_g.to_le_bytes(), &chk_tg.to_le_bytes(), &chk_q.to_le_bytes()])
-        } else {
-            sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/n2p", &chk_e.to_le_bytes(), &chk_te.to_le_bytes(), &chk_q.to_le_bytes()])
+        let all_eq = {
+            let mut b = Builder::new();
+            let p_chk = b.inputs(PROVER, 640);
+            let n_chk = b.inputs(NOTARY, 640);
+            let eq_bits: Vec<Bit> = p_chk
+                .iter()
+                .zip(&n_chk)
+                .map(|(&x, &y)| {
+                    let d = b.xor(x, y);
+                    b.not(d)
+                })
+                .collect();
+            let ok_bit = and_tree(&mut b, eq_bits);
+            let st = Stage {
+                id: sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/v2", &self.party.sid, &hop.to_le_bytes(), &coin]),
+                circuit: b.finish(),
+                carried: vec![],
+                outputs: vec![Output { bits: vec![ok_bit], to: vec![PROVER, NOTARY] }],
+                keep: vec![],
+            };
+            self.query_bytes += stage_est_bytes(st.circuit.ands, 1280);
+            let mut my_chk = Vec::with_capacity(640);
+            for v in [chk_g, chk_e, chk_q, chk_tg, chk_te] {
+                push_u128_bits(&mut my_chk, v);
+            }
+            let res = self.party.run_stage(&st, &my_chk)?;
+            my_chk.zeroize();
+            res.outputs[0].as_ref().expect("both parties receive DPF check bit")[0] == 1
         };
-        let want_peer = if me == PROVER {
-            sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/n2p", &chk_e.to_le_bytes(), &chk_te.to_le_bytes(), &chk_q.to_le_bytes()])
-        } else {
-            sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/p2n", &chk_g.to_le_bytes(), &chk_tg.to_le_bytes(), &chk_q.to_le_bytes()])
-        };
-        let peer_proof = if me == PROVER {
-            self.party.net.send(peer, my_proof.to_vec())?;
-            self.party.net.recv(peer)?
-        } else {
-            let r = self.party.net.recv(peer)?;
-            self.party.net.send(peer, my_proof.to_vec())?;
-            r
-        };
-        self.query_bytes += 64;
-        if peer_proof.len() != 32 || !ct_eq(&peer_proof, &want_peer) {
+        if !all_eq {
             return cheat(Check::Mac, peer);
         }
 
         Ok(w_t)
     }
 
-    /// Evaluate the bounded-query garbled PRF on secret `TriWire` `idx_bits` using `pqtlsn-mpc`'s
+    /// Evaluate the bounded-query garbled PRF on secret KRRW18 `idx_handles` using `pqtlsn-mpc`'s
     /// Lean-proved KRRW18 stage (`Artifact::ChaCha20Block` or `Artifact::Aes128Cipher`), returning
     /// 64 `TriWire`s of the keystream / PRF unmasking pad at `idx`.
-    fn eval_bounded_query_prf(&mut self, idx_bits: &[TriWire]) -> Result<Vec<TriWire>> {
+    fn eval_bounded_query_prf(&mut self, idx_handles: &[Handle]) -> Result<Vec<TriWire>> {
         let hop = self.hop_counter;
-        let (idx_handles, bridge_bytes) = triwires_to_handles(self.party, idx_bits)?;
-        self.query_bytes += bridge_bytes;
 
         let stage = match &self.unmask {
             UnmaskMode::Sats0ChaCha { key_handles, nonce, base_counter } => {
@@ -1856,7 +2051,7 @@ impl<'a> ConciseSats0Gram<'a> {
                 ];
                 let selected = mux8_word64(&mut b, &ks512, word_sel);
                 let mut carried = key_handles.clone();
-                carried.extend_from_slice(&idx_handles);
+                carried.extend_from_slice(idx_handles);
                 Stage {
                     id: sha3_256_parts(&[b"pqtlsn/gram/chacha-prf/v1", &self.party.sid, &hop.to_le_bytes()]),
                     circuit: b.finish(),
@@ -1880,7 +2075,7 @@ impl<'a> ConciseSats0Gram<'a> {
                 let mut carried = Vec::with_capacity(2816 + idx_handles.len());
                 carried.extend_from_slice(prover_rk_handles);
                 carried.extend_from_slice(notary_rk_handles);
-                carried.extend_from_slice(&idx_handles);
+                carried.extend_from_slice(idx_handles);
                 Stage {
                     id: sha3_256_parts(&[b"pqtlsn/gram/aes-prf/v1", &self.party.sid, &hop.to_le_bytes()]),
                     circuit: b.finish(),
@@ -1892,20 +2087,24 @@ impl<'a> ConciseSats0Gram<'a> {
         };
 
         // Account for exact KRRW18 garbled half-gate table bytes (`257 bits` per AND gate + checks).
-        let stage_ands = stage.circuit.ands as u64;
-        self.query_bytes += stage_ands * 32 + stage_ands.div_ceil(8) + 96;
+        self.query_bytes += stage_est_bytes(stage.circuit.ands, 0);
         let res = self.party.run_stage(&stage, &[])?;
         Ok(handles_to_triwires(self.party, &res.kept))
     }
 
     /// Sublinear oblivious RAM read at secret `TriWire` index `idx_bits` (`addr_bits` LSB-first):
-    /// 1. Maliciously-authenticated 2-party GGM-DPF lookup on concise table `T` (`O(log N * lambda)`).
+    /// 1. Authenticated 2-party GGM-DPF lookup on concise table `T` (`O(log N * lambda)`).
     /// 2. Bounded-query garbled PRF unmasking (`ChaCha20` or `AES-128`, `O(1)` in `N`).
     /// 3. Last-write-wins lookup over the hierarchical `Garbled Merge` ephemeral write overlay.
     pub fn read(&mut self, idx_bits: &[TriWire]) -> Result<Vec<TriWire>> {
+        if self.ram_ops >= self.max_queries {
+            return Err(MpcError::Protocol("ConciseSats0Gram max_queries budget exceeded"));
+        }
         assert_eq!(idx_bits.len(), self.addr_bits);
-        let t_word = self.dpf_read_concise_table(idx_bits)?;
-        let prf_pad = self.eval_bounded_query_prf(idx_bits)?;
+        let (idx_handles, bridge_bytes) = triwires_to_handles(self.party, idx_bits)?;
+        self.query_bytes += bridge_bytes;
+        let t_word = self.dpf_read_concise_table(&idx_handles)?;
+        let prf_pad = self.eval_bounded_query_prf(&idx_handles)?;
         let base_plain: Vec<TriWire> = t_word.into_iter().zip(prf_pad).map(|(a, b)| a.xor(b)).collect();
 
         let overlay_ands = self.overlay.lookup_ands();
@@ -1920,6 +2119,7 @@ impl<'a> ConciseSats0Gram<'a> {
                 &h,
                 &mut self.tweak_counter,
                 overlay_ands,
+                overlay_ands.saturating_mul(TAPE_BYTES_PER_AND),
                 #[cfg(any(test, feature = "fault-injection"))]
                 fault,
                 |ctx| self.overlay.lookup(ctx, idx_bits, &base_plain),
@@ -1936,6 +2136,9 @@ impl<'a> ConciseSats0Gram<'a> {
     /// `is_write` (`TriWire`), updating the hierarchical write overlay via Symmetric Garbled Merge
     /// (`ePrint 2026/761`) without touching the immutable `SATS_0` ciphertext table.
     pub fn write(&mut self, idx_bits: &[TriWire], val_bits: &[TriWire], is_write: TriWire) -> Result<()> {
+        if self.ram_ops >= self.max_queries {
+            return Err(MpcError::Protocol("ConciseSats0Gram max_queries budget exceeded"));
+        }
         assert_eq!(idx_bits.len(), self.addr_bits);
         assert_eq!(val_bits.len(), WORD_BITS);
         let merge_ands = self.overlay.insert_ands();
@@ -1947,6 +2150,7 @@ impl<'a> ConciseSats0Gram<'a> {
             &h,
             &mut self.tweak_counter,
             merge_ands,
+            merge_ands.saturating_mul(TAPE_BYTES_PER_AND),
             #[cfg(any(test, feature = "fault-injection"))]
             fault,
             |ctx| self.overlay.insert(ctx, idx_bits, val_bits, is_write),
@@ -1995,10 +2199,13 @@ fn mux8_word64(b: &mut Builder, block512: &[Bit], word_sel: [Bit; 3]) -> Vec<Bit
 /// [`ConciseSats0Gram`].
 ///
 /// Each 64-bit word in the notarized TLS response stores a packed `(key: u32, value: u32)` record
-/// (`(key << 32) | value`) sorted in strictly ascending key order. Executes exact
-/// `Q = floor(log2 N) + 1` oblivious RAM reads (`14` reads for `16,383` records, `15` for `16,384`)
-/// while keeping the target key, probe path `mid_0, ..., mid_{Q-1}`, and all `N - Q` unvisited
-/// words completely hidden from the Notary.
+/// (`(key << 32) | value`). Positive membership (`predicate_result == true`) unconditionally
+/// witnesses an actual matching record in the committed table; non-membership
+/// (`predicate_result == false`) is sound **under the unverified precondition that the table's
+/// 32-bit keys are sorted in strictly ascending order** (bound into `query_spec_digest`).
+/// Executes exact `Q = floor(log2 N) + 1` oblivious RAM reads (`14` reads for `16,383` records,
+/// `15` for `16,384`) while keeping the target key, probe path `mid_0, ..., mid_{Q-1}`, and all
+/// `N - Q` unvisited words hidden from the Notary.
 #[derive(Clone, Copy, Debug)]
 pub struct SortedBinarySearchQuery {
     /// If `true`, disclose the matched 32-bit value in [`GramPredicateAttestation::disclosed_value`]
@@ -2114,20 +2321,13 @@ impl SortedBinarySearchQuery {
         let disclosed_value = if self.disclose_value && found_bit { Some(gram.open_u64(&matched_val)?) } else { None };
         let query_spec_digest = keccak256_parts(&[
             QUERY_SPEC_DOMAIN,
-            b"sorted-binary-search/v1",
+            b"sorted-binary-search/v2",
+            b"precondition:strictly-ascending-keys",
             &(n as u64).to_le_bytes(),
             &(steps as u32).to_le_bytes(),
             &[u8::from(self.disclose_value)],
         ]);
-        let attestation = GramPredicateAttestation::new(
-            gram.response_commitment(),
-            gram.sats_commitment(),
-            query_spec_digest,
-            steps as u32,
-            n as u64,
-            found_bit,
-            disclosed_value,
-        );
+        let attestation = GramPredicateAttestation::new(gram.table_binding(), query_spec_digest, steps as u32, n as u64, found_bit, disclosed_value);
         Ok((attestation, gram.stats()))
     }
 }
@@ -2189,9 +2389,17 @@ impl BoundedDfaOrPointerPathQuery {
         }
         let me = gram.party.me();
         let delta = gram.party.pre.delta;
+        if me == PROVER {
+            if let Some(sp) = prover_start_ptr {
+                if usize::from(sp) >= n {
+                    return Err(MpcError::Protocol("DFA start pointer out of range"));
+                }
+            }
+        }
         let has_writes = self.rules.iter().any(|r| r.mark_visited_write);
 
         let mut cur_ptr = gram.input_word(PROVER, d, prover_start_ptr.map(u64::from))?;
+        let mut ptr_hi_oob = TriWire::constant(me, delta, false);
         let mut state: Vec<TriWire> = (0..16).map(|i| TriWire::constant(me, delta, ((self.initial_state >> i) & 1) == 1)).collect();
         let mut acc: Vec<TriWire> = vec![TriWire::constant(me, delta, false); 64];
 
@@ -2199,12 +2407,19 @@ impl BoundedDfaOrPointerPathQuery {
             let old_ptr = cur_ptr.clone();
             let word = gram.read(&old_ptr)?;
             let next_ptr_bits = word[..d].to_vec();
+            let next_ptr_hi = word[d..16].to_vec();
             let tag_bits = word[16..32].to_vec();
             let payload_bits = word[32..64].to_vec();
 
-            let per_rule_ands = 16 + 16 + 16 + 8;
-            let step_ands = self.rules.len() * per_rule_ands + 64 * 2 + d + 64;
-            let (next_state, next_acc, next_ptr, do_write, sentinel_word) = gram.run_tri(step_ands, |ctx| {
+            let per_rule_ands = 56;
+            let step_ands = self.rules.len() * per_rule_ands + 160 + d;
+            let (next_state, next_acc, next_ptr, next_hi_oob, do_write, sentinel_word) = gram.run_tri(step_ands, |ctx| {
+                // Enforce `old_ptr < logical_len` AND no truncated high bits (`word[d..16] == 0`)
+                // obliviously so padding ghost words (`n <= idx < 2^d`) can never fire a rule.
+                let old_lt_n = if n == (1usize << d) { ctx.constant(true) } else { ctx.lt_const(&old_ptr, n as u64)? };
+                let not_hi_oob = ctx.not(ptr_hi_oob);
+                let in_range = ctx.and(old_lt_n, not_hi_oob)?;
+
                 let mut matched_any = ctx.constant(false);
                 let mut out_state = state.clone();
                 let mut do_accum = ctx.constant(false);
@@ -2213,7 +2428,8 @@ impl BoundedDfaOrPointerPathQuery {
                 for rule in &self.rules {
                     let st_eq = ctx.eq_const(&state, u64::from(rule.from_state))?;
                     let tg_eq = ctx.eq_const(&tag_bits, u64::from(rule.match_tag))?;
-                    let fire = ctx.and(st_eq, tg_eq)?;
+                    let raw_fire = ctx.and(st_eq, tg_eq)?;
+                    let fire = ctx.and(in_range, raw_fire)?;
                     let not_prev = ctx.not(matched_any);
                     let first_fire = ctx.and(fire, not_prev)?;
                     matched_any = ctx.or(matched_any, first_fire)?;
@@ -2234,13 +2450,20 @@ impl BoundedDfaOrPointerPathQuery {
                 let (acc_plus, _) = ctx.add_word(&acc, &payload_ext)?;
                 let acc_new = ctx.mux_word(do_accum, &acc_plus, &acc)?;
                 let ptr_new = ctx.mux_word(matched_any, &next_ptr_bits, &old_ptr)?;
+                let follow_hi_oob = if next_ptr_hi.is_empty() {
+                    ctx.constant(false)
+                } else {
+                    let hi_zero = ctx.eq_const(&next_ptr_hi, 0)?;
+                    ctx.not(hi_zero)
+                };
+                let hi_oob_new = ctx.mux_bit(matched_any, follow_hi_oob, ptr_hi_oob)?;
 
                 // Overwrite tag field with `VISITED_SENTINEL_TAG` in ephemeral write overlay.
                 let mut sentinel = word.clone();
                 for i in 0..16 {
                     sentinel[16 + i] = ctx.constant(((Self::VISITED_SENTINEL_TAG >> i) & 1) == 1);
                 }
-                Ok((out_state, acc_new, ptr_new, do_mark, sentinel))
+                Ok((out_state, acc_new, ptr_new, hi_oob_new, do_mark, sentinel))
             })?;
 
             if has_writes {
@@ -2249,6 +2472,7 @@ impl BoundedDfaOrPointerPathQuery {
             state = next_state;
             acc = next_acc;
             cur_ptr = next_ptr;
+            ptr_hi_oob = next_hi_oob;
         }
 
         // Evaluate final predicate `(state == accept_state) && (acc >= min_accumulated_payload)`.
@@ -2269,7 +2493,7 @@ impl BoundedDfaOrPointerPathQuery {
         }
         let query_spec_digest = keccak256_parts(&[
             QUERY_SPEC_DOMAIN,
-            b"bounded-dfa-pointer/v1",
+            b"bounded-dfa-pointer/v2",
             &(n as u64).to_le_bytes(),
             &(self.steps as u32).to_le_bytes(),
             &self.initial_state.to_le_bytes(),
@@ -2277,15 +2501,7 @@ impl BoundedDfaOrPointerPathQuery {
             &self.min_accumulated_payload.to_le_bytes(),
             &rule_bytes,
         ]);
-        let attestation = GramPredicateAttestation::new(
-            gram.response_commitment(),
-            gram.sats_commitment(),
-            query_spec_digest,
-            self.steps as u32,
-            n as u64,
-            predicate_result,
-            None,
-        );
+        let attestation = GramPredicateAttestation::new(gram.table_binding(), query_spec_digest, self.steps as u32, n as u64, predicate_result, None);
         Ok((attestation, gram.stats()))
     }
 }
@@ -2507,8 +2723,11 @@ mod tests {
             assert_eq!(res[PROVER].0, res[NOTARY].0);
             let att = &res[PROVER].0;
             assert!(att.verify_digest());
-            assert_eq!(att.response_commitment, shares.response_commitment);
-            assert_eq!(att.sats_commitment, shares.sats_commitment);
+            assert_eq!(att.table.response_commitment, shares.response_commitment);
+            assert_eq!(att.table.sats_commitment, shares.sats_commitment);
+            assert!(att.table.zero_copy);
+            assert_eq!(att.table.nonce, shares.nonce);
+            assert_eq!(att.table.base_counter, shares.base_counter);
             assert_eq!(att.predicate_result, want_ok, "threshold={threshold}");
             assert_eq!(att.disclosed_value, None);
         }
@@ -2532,10 +2751,10 @@ mod tests {
             let expected: Vec<u64> = hop_indices.iter().map(|&i| plain[i]).collect();
 
             let (mut parties, net_stats) = two_parties();
-            // Pre-fill triples so `net_stats` measures online protocol bytes cleanly.
-            let triple_budget = if zero_copy { q * (10_500 + 16 * 128 + 1_024) } else { 2_600 + q * (10_500 + 16 * 128 + 1_024) };
+            // Pre-fill triples and abits so `net_stats` measures online protocol bytes cleanly.
+            let triple_budget = if zero_copy { 38_400 + q * 16_000 } else { 2_600 + q * 16_000 };
             all_ok(run_all(&mut parties, |p| {
-                p.ensure_abits(triple_budget / 2 + 4096)?;
+                p.ensure_abits(triple_budget * 2 + 8_192)?;
                 p.ensure_triples(triple_budget, 1 << 16)
             }))
             .unwrap();
@@ -2584,7 +2803,7 @@ mod tests {
         assert_eq!(zc_64k.initial_table_bytes, 0);
         // 16x larger memory causes < 1.15x total wire growth (strictly O(Q * log N), zero 128*N blowup!).
         assert!(wire_zc_64k * 100 < wire_zc_4k * 115, "expected sublinear growth: 4K={wire_zc_4k}, 64K={wire_zc_64k}");
-        assert!(wire_zc_64k < zc_64k.epigram_initial_wire_label_bytes / 7);
+        assert!(wire_zc_64k < zc_64k.epigram_initial_wire_label_bytes / 5);
 
         // RawShares Concise GRAM (2026/3133) mode: 2*M init (64x smaller than epiGRAM's 128*M)
         // + strictly sublinear query phase!
@@ -2681,7 +2900,7 @@ mod tests {
                 let (w_s, _) = input_tri_bits(p, PROVER, 1, &s_bits)?;
                 let h = gram_hash(&p.sid, b"tri-word-test", 0);
                 let mut tw = 0u64;
-                let (out, _) = run_tri_tape(p, &h, &mut tw, 0, GramFault::None, |ctx| {
+                let (out, _) = run_tri_tape(p, &h, &mut tw, 0, 2 * REVEAL_BYTES + 64 * JOIN_CORR_BYTES, GramFault::None, |ctx| {
                     let left = ctx.buffer_word(&w_a, w_s[0], true)?;
                     let right = ctx.buffer_word(&w_b, w_s[0], false)?;
                     ctx.join_word(&left, &right)
@@ -2697,5 +2916,424 @@ mod tests {
             let want = if sel { 0xDEAD_BEEF_CAFE_0123 } else { 0x0123_4567_89AB_CDEF };
             assert_eq!(res, vec![want, want], "sel={sel}");
         }
+    }
+
+    /// 7. C1 + H3 regression & transcript-analysis test:
+    ///    - Part A reproduces the real active breaks on the old wire-MAC OT (`H3` selective
+    ///      failure) and old Step-4 check digest (offline index dictionary oracle), recovering
+    ///      `true_idx` with 100% accuracy.
+    ///    - Part B runs the patched KRRW18-authenticated DPF keygen across distinct secret indices
+    ///      `idx_0 != idx_1` and verifies that for EVERY alternative index `alt_idx in 0..N` and
+    ///      EVERY alternative peer global key `alt_delta`, there exists a unique peer on-path
+    ///      seed/leaf preimage producing the bit-for-bit identical opened transcript
+    ///      `(cw_l, tcw_l, tcw_r, cw_g, cw_e)` (0 distinguishing advantage, 0 bits of `Delta`),
+    ///      plus identical wire byte count across `idx_0 != idx_1`.
+    #[test]
+    fn dpf_keygen_hides_index_and_peer_delta_against_c1_attack() {
+        // ---- Part A: Demonstrate the real breaks in the old DIY wire-MAC OT + hash-digest check:
+        // (1) H3 selective failure: corrupting `ot_ct` at level `l` flips `cw` iff `x0 == 1`, so an
+        //     active Notary recovers every bit `x0` and thus `alpha = x0 ^ x1` -> exact `true_idx`!
+        // (2) Old Step-4 check-digest offline dictionary oracle: corrupting `cw_g` by `eps` lets a
+        //     malicious Notary recover ALL `d` bits of `true_idx` offline from 1 abort digest!
+        // (Note: we also verify that `REVIEW_12`'s honest-transcript `A` equals `cw ^ R1` when
+        // `x1 == 0` and `cw ^ L1` when `x1 == 1` — i.e. `lose0`, not `keep0` — while the active H3
+        // and Step-4 digest leaks are 100% exploitable on the old protocol.)
+        let d = 6usize;
+        let n_pad = 1usize << d;
+        let true_idx = 43usize;
+        let mut prg = Prg::from_os();
+        let sid = prg.seed();
+        let h_tree = gram_hash(&sid, b"dpf-tree", 0);
+        let h_ot = gram_hash(&sid, b"dpf-ot", 0);
+        let delta_g = prg.next_u128() | 1;
+        let delta_e = prg.next_u128() & !1;
+
+        let mut idx_e = Vec::with_capacity(d);
+        let mut idx_g = Vec::with_capacity(d);
+        for b in 0..d {
+            let x = ((true_idx >> b) & 1) as u8;
+            let gv = (prg.next_u64() & 1) as u8;
+            let ev = gv ^ x;
+            let gk = prg.next_u128();
+            let gm = prg.next_u128();
+            idx_g.push(TriWire { key: gk, mac: gm, val: gv });
+            idx_e.push(TriWire { key: gk ^ (delta_g & mask128(x == 1)), mac: gm ^ (delta_e & mask128(x == 1)), val: ev });
+        }
+
+        // (1) H3 selective failure on old wire-MAC OT recovers every bit of `true_idx`:
+        let mut recovered_h3_idx = 0usize;
+        for l in 0..d {
+            let sum_l0 = prg.next_u128() & !1;
+            let sum_r0 = prg.next_u128() & !1;
+            let sum_l1 = prg.next_u128() & !1;
+            let sum_r1 = prg.next_u128() & !1;
+            let d0 = sum_l0 ^ sum_r0;
+            let d1 = sum_l1 ^ sum_r1;
+            let we = idx_e[d - 1 - l];
+            let wg = idx_g[d - 1 - l];
+            let (x0, x1) = (we.val & 1, wg.val & 1);
+            let (tw_n2p, tw_p2n) = ((2 * l) as u64, (2 * l + 1) as u64);
+
+            let k0_n = wg.key ^ (delta_g & mask128(x1 == 1));
+            let [mn0, mn1] = h_ot.hash_n([k0_n, k0_n ^ delta_g], [tw_n2p, tw_n2p]);
+            let ct_n_honest = mn0 ^ mn1 ^ d1;
+            let ct_n_corrupt = ct_n_honest ^ 0xDEAD_BEEF;
+            let k0_p = we.mac ^ (delta_e & mask128(x0 == 1));
+            let [mp0, _mp1] = h_ot.hash_n([k0_p, k0_p ^ delta_e], [tw_p2n, tw_p2n]);
+
+            let cw_honest = (sum_r0 ^ (d0 & mask128(x0 == 1)) ^ mp0 ^ (h_ot.hash(we.key, tw_n2p) ^ (ct_n_honest & mask128(x0 == 1))))
+                ^ (sum_r1 ^ (d1 & mask128(x1 == 1)) ^ mn0 ^ mp0 ^ (d0 & mask128(x1 == 1)));
+            let cw_corrupt = (sum_r0 ^ (d0 & mask128(x0 == 1)) ^ mp0 ^ (h_ot.hash(we.key, tw_n2p) ^ (ct_n_corrupt & mask128(x0 == 1))))
+                ^ (sum_r1 ^ (d1 & mask128(x1 == 1)) ^ mn0 ^ mp0 ^ (d0 & mask128(x1 == 1)));
+            // Corruption aborts iff `cw_corrupt != cw_honest`, which happens iff `x0 == 1`!
+            let learned_x0 = u8::from(cw_corrupt != cw_honest);
+            let learned_alpha = learned_x0 ^ x1;
+            recovered_h3_idx = (recovered_h3_idx << 1) | usize::from(learned_alpha);
+        }
+        assert_eq!(recovered_h3_idx, true_idx, "H3 selective failure on old OT recovers exact idx");
+
+        // (2) Old Step-4 digest offline dictionary oracle recovers `true_idx` in 1 abort:
+        let beta: Vec<u128> = (0..d).map(|_| prg.next_u128()).collect();
+        let mut p_beta = vec![0u128; n_pad];
+        p_beta[0] = 1u128;
+        for k in 0..d {
+            let half = 1usize << k;
+            for j in 0..half {
+                p_beta[j + half] = gf128::mul(p_beta[j], beta[k]);
+            }
+        }
+        let table_demo: Vec<u64> = (0..n_pad).map(|i| 0x1000_0000u64 + (i as u64) * 17).collect();
+        let eps = 0xCAFE_BABEu128;
+        let chk_g_n = prg.next_u128();
+        let chk_tg_n = prg.next_u128();
+        let chk_q_n = prg.next_u128();
+        // Prover's check values shift by `(eps * P_beta(true_idx), eps * T[true_idx], 0)`:
+        let chk_g_p = chk_g_n ^ gf128::mul(eps, p_beta[true_idx]);
+        let chk_tg_p = chk_tg_n ^ gf128::mul(eps, u128::from(table_demo[true_idx]));
+        let old_digest = sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/p2n", &chk_g_p.to_le_bytes(), &chk_tg_p.to_le_bytes(), &chk_q_n.to_le_bytes()]);
+        let dict_hit = (0..n_pad).find(|&j| {
+            let cg = chk_g_n ^ gf128::mul(eps, p_beta[j]);
+            let ctg = chk_tg_n ^ gf128::mul(eps, u128::from(table_demo[j]));
+            sha3_256_parts(&[b"pqtlsn/gram/dpf-chk/p2n", &cg.to_le_bytes(), &ctg.to_le_bytes(), &chk_q_n.to_le_bytes()]) == old_digest
+        });
+        assert_eq!(dict_hit, Some(true_idx), "old Step-4 digest leaks exact idx offline in 1 abort");
+        let _ = h_tree;
+
+        // ---- Part B: Live patched `ConciseSats0Gram` DPF keygen across `idx_0 != idx_1`.
+        let plain: Vec<u64> = (0..n_pad).map(|i| 0x7700_0000_0000_0000u64 | (i as u64)).collect();
+        let sats0 = prg.seed();
+        let mut nonce = [0u8; 12];
+        prg.fill(&mut nonce);
+        let shares = Sats0ChaChaShares::from_plaintext_and_sats0(&plain, &sats0, &nonce, 1);
+
+        let run_read = |target_idx: usize| -> (Vec<(DpfTrace, u128)>, [u8; 32], u64) {
+            let (mut parties, net_stats) = two_parties();
+            let sid = parties[0].sid;
+            all_ok(run_all(&mut parties, |p| {
+                p.ensure_abits(200_000)?;
+                p.ensure_triples(80_000, 1 << 16)
+            }))
+            .unwrap();
+            let before = net_stats.snapshot();
+            let out = all_ok(run_all(&mut parties, |p| {
+                let me = p.me();
+                let my_delta = p.pre.delta;
+                let ks = if me == PROVER { &shares.prover_key_share } else { &shares.notary_key_share };
+                let mut gram =
+                    ConciseSats0Gram::from_sats0_chacha(p, &shares.c_tls, ks, shares.nonce, shares.base_counter, shares.sats_commitment, 2)?;
+                let idx_w = gram.input_word(PROVER, d, (me == PROVER).then_some(target_idx as u64))?;
+                let w = gram.read(&idx_w)?;
+                let got = gram.open_u64(&w)?;
+                assert_eq!(got, plain[target_idx]);
+                Ok((gram.last_dpf_trace.clone().unwrap(), my_delta))
+            }))
+            .unwrap();
+            let wire = net_stats.snapshot().since(&before).bytes;
+            (out, sid, wire)
+        };
+
+        let (run0, sid0, wire0) = run_read(13);
+        let (run1, _sid1, wire1) = run_read(42);
+        // Zero secret-dependent wire-length side channel across `idx_0 != idx_1`: the only
+        // per-run variation is public `beta`-dependent constant folding in `vdpf-acc`, accounted
+        // for down to the exact byte (`32*a + 2*ceil(a/8) + 2*ceil(2a/8)`).
+        let krrw_and_bytes = |a: usize| -> u64 { (32 * a + 2 * a.div_ceil(8) + 2 * (2 * a).div_ceil(8)) as u64 };
+        assert_eq!(
+            wire0 - krrw_and_bytes(run0[PROVER].0.acc_ands),
+            wire1 - krrw_and_bytes(run1[PROVER].0.acc_ands),
+            "wire byte length (net of public-coin vdpf-acc folding) must be independent of secret index"
+        );
+        // Both parties observe the exact same opened `(cw, tcw_l, tcw_r, cw_g, cw_e)`.
+        assert_eq!(run0[PROVER].0.level_cws, run0[NOTARY].0.level_cws);
+        assert_eq!((run0[PROVER].0.cw_g, run0[PROVER].0.cw_e), (run0[NOTARY].0.cw_g, run0[NOTARY].0.cw_e));
+
+        // Exact bijective preimage check (`0` distinguishing advantage across ALL `alt_idx in 0..64`
+        // AND `0` bits of peer `Delta`) for BOTH Notary's view and Prover's view!
+        let h_tree0 = gram_hash(&sid0, b"dpf-tree", run0[NOTARY].0.hop);
+        let h_pay0 = gram_hash(&sid0, b"dpf-pay", run0[NOTARY].0.hop);
+        for viewer in [NOTARY, PROVER] {
+            let (trace, viewer_delta) = &run0[viewer];
+            let peer_delta = run0[1 - viewer].1;
+            // Rebuild viewer's own GGM level sums from `trace.root_seed` + `trace.level_cws`.
+            let mut my_seeds = vec![trace.root_seed];
+            let mut my_ctrls = vec![u8::from(viewer == NOTARY)];
+            let mut my_level_sums = Vec::with_capacity(d);
+            for l in 0..d {
+                let count = my_seeds.len();
+                let (mut sl, mut sr, mut tl, mut tr) = (vec![0u128; count], vec![0u128; count], vec![0u8; count], vec![0u8; count]);
+                let (mut sum_l, mut sum_r, mut sum_tl, mut sum_tr) = (0u128, 0u128, 0u8, 0u8);
+                for j in 0..count {
+                    let [lr, rr] = h_tree0.hash_n([my_seeds[j], my_seeds[j]], [(2 * l) as u64, (2 * l + 1) as u64]);
+                    sl[j] = lr & !1;
+                    tl[j] = (lr & 1) as u8;
+                    sr[j] = rr & !1;
+                    tr[j] = (rr & 1) as u8;
+                    sum_l ^= sl[j];
+                    sum_tl ^= tl[j];
+                    sum_r ^= sr[j];
+                    sum_tr ^= tr[j];
+                }
+                my_level_sums.push((sum_l, sum_r, sum_tl, sum_tr));
+                let (cw, tcw_l, tcw_r) = trace.level_cws[l];
+                let mut ns = vec![0u128; count * 2];
+                let mut nt = vec![0u8; count * 2];
+                for j in 0..count {
+                    let m = mask128(my_ctrls[j] == 1);
+                    let tb = my_ctrls[j];
+                    ns[2 * j] = sl[j] ^ (cw & m);
+                    nt[2 * j] = tl[j] ^ (tcw_l & tb);
+                    ns[2 * j + 1] = sr[j] ^ (cw & m);
+                    nt[2 * j + 1] = tr[j] ^ (tcw_r & tb);
+                }
+                my_seeds = ns;
+                my_ctrls = nt;
+            }
+            let (mut my_sum_vg, mut my_sum_ve) = (0u128, 0u128);
+            for j in 0..n_pad {
+                let [gv, ev] = h_pay0.hash_n([my_seeds[j], my_seeds[j]], [2 * j as u64, 2 * j as u64 + 1]);
+                my_sum_vg ^= gv;
+                my_sum_ve ^= ev;
+            }
+
+            // For EVERY candidate index `alt_idx` (including 13 and 42) and ANY arbitrary candidate
+            // peer Delta (`alt_delta_peer`), construct the unique peer preimage matching the EXACT
+            // live `(level_cws, cw_g, cw_e)`:
+            let alt_delta_peer = peer_delta ^ 0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0;
+            for alt_idx in 0..n_pad {
+                for l in 0..d {
+                    let alpha = ((alt_idx >> (d - 1 - l)) & 1) == 1;
+                    let (my_l, my_r, my_tl, my_tr) = my_level_sums[l];
+                    let (cw, tcw_l, tcw_r) = trace.level_cws[l];
+                    // Arbitrary kept seed `k_peer` (free, independent of `(cw, tcw_l, tcw_r)`!).
+                    let k_peer = (0x1111_2222_3333_4444u128 ^ (alt_idx as u128) ^ ((l as u128) << 64)) & !1;
+                    let (peer_l, peer_r, peer_tl, peer_tr) = if alpha {
+                        (cw ^ my_l, k_peer, tcw_l ^ my_tl, tcw_r ^ my_tr ^ 1)
+                    } else {
+                        (k_peer, cw ^ my_r, tcw_l ^ my_tl ^ 1, tcw_r ^ my_tr)
+                    };
+                    // Verify forward evaluation reproduces `(cw, tcw_l, tcw_r)` bit-for-bit!
+                    let sim_cw = (my_r ^ peer_r) ^ (if alpha { (my_l ^ my_r) ^ (peer_l ^ peer_r) } else { 0 });
+                    let sim_tcw_l = (my_tl ^ peer_tl ^ u8::from(alpha) ^ 1) & 1;
+                    let sim_tcw_r = (my_tr ^ peer_tr ^ u8::from(alpha)) & 1;
+                    assert_eq!((sim_cw, sim_tcw_l, sim_tcw_r), (cw, tcw_l, tcw_r));
+                }
+                // Leaf stage: for ANY `alt_delta_peer`, unique `(peer_sum_vg, peer_sum_ve)` reproduces
+                // `(cw_g, cw_e)` bit-for-bit!
+                let (sim_cw_g, sim_cw_e) = if viewer == NOTARY {
+                    let peer_vg = trace.cw_g ^ my_sum_vg ^ viewer_delta;
+                    let peer_ve = trace.cw_e ^ my_sum_ve ^ alt_delta_peer;
+                    (peer_vg ^ my_sum_vg ^ viewer_delta, peer_ve ^ my_sum_ve ^ alt_delta_peer)
+                } else {
+                    let peer_vg = trace.cw_g ^ my_sum_vg ^ alt_delta_peer;
+                    let peer_ve = trace.cw_e ^ my_sum_ve ^ viewer_delta;
+                    (my_sum_vg ^ peer_vg ^ alt_delta_peer, my_sum_ve ^ peer_ve ^ viewer_delta)
+                };
+                assert_eq!((sim_cw_g, sim_cw_e), (trace.cw_g, trace.cw_e));
+            }
+            // Also verify raw leaf sums never directly expose `peer_delta`.
+            if viewer == NOTARY {
+                assert_ne!(trace.cw_e ^ my_sum_ve, peer_delta);
+            } else {
+                assert_ne!(trace.cw_g ^ my_sum_vg, peer_delta);
+            }
+        }
+        // Keep `run1` traces checked as well.
+        assert_eq!(run1[PROVER].0.level_cws, run1[NOTARY].0.level_cws);
+    }
+
+    /// 8. H1 regression test: a malicious Notary sending an out-of-budget tri-state tape length
+    ///    header (`u64::MAX` or `budget + 1`) is rejected by the honest Prover with
+    ///    `Err(MpcError::Malformed(_))` BEFORE any allocation or `recv_chunked`.
+    #[test]
+    fn malformed_tri_tape_length_header_rejected_without_allocating() {
+        for bad_len in [u64::MAX, (TAPE_BYTES_PER_AND as u64) + 1] {
+            let (mut parties, _) = two_parties();
+            let results = run_all(&mut parties, |p| {
+                let h = gram_hash(&p.sid, b"h1-test", 0);
+                let mut tw = 0u64;
+                if p.me() == NOTARY {
+                    p.ensure_triples(1, p.triple_batch)?;
+                    let _ = p.take_triples(1);
+                    p.net.send(PROVER, bad_len.to_le_bytes().to_vec())?;
+                    Ok(())
+                } else {
+                    let _ = run_tri_tape(p, &h, &mut tw, 1, TAPE_BYTES_PER_AND, GramFault::None, |_ctx| Ok(()))?;
+                    Ok(())
+                }
+            });
+            assert!(matches!(results[PROVER], Err(MpcError::Malformed(_))), "bad_len={bad_len}: expected Malformed, got {:?}", results[PROVER]);
+        }
+    }
+
+    /// 9. H2 regression test: wrong `SATS_0` key shares from either Prover or Notary are caught
+    ///    inside `from_sats0_chacha` via `satsCommit_eval` (`Check::PublicInput`), and
+    ///    `GramPredicateAttestation::compute_digest` binds `nonce`, `base_counter`, and `zero_copy`.
+    #[test]
+    fn wrong_sats0_key_share_rejected_by_sats_commitment() {
+        let mut prg = Prg::from_os();
+        let plain: Vec<u64> = (0..16).map(|i| 0x4200_0000 + i as u64).collect();
+        let sats0 = prg.seed();
+        let mut nonce = [0u8; 12];
+        prg.fill(&mut nonce);
+        let shares = Sats0ChaChaShares::from_plaintext_and_sats0(&plain, &sats0, &nonce, 7);
+
+        for attacker in [PROVER, NOTARY] {
+            let honest = 1 - attacker;
+            let (mut parties, _) = two_parties();
+            let results = run_all(&mut parties, |p| {
+                let me = p.me();
+                let mut ks = if me == PROVER { shares.prover_key_share } else { shares.notary_key_share };
+                if me == attacker {
+                    ks[0] ^= 1;
+                }
+                let _gram = ConciseSats0Gram::from_sats0_chacha(p, &shares.c_tls, &ks, shares.nonce, shares.base_counter, shares.sats_commitment, 2)?;
+                Ok(())
+            });
+            assert!(
+                matches!(results[honest], Err(MpcError::Cheat { check: Check::PublicInput, peer: Some(p) }) if p == attacker),
+                "attacker={attacker}: honest party got {:?}",
+                results[honest]
+            );
+        }
+
+        // Verify `TableBinding` fields (`nonce`, `base_counter`, `zero_copy`) affect `attestation_digest`.
+        let base_tb = TableBinding {
+            response_commitment: shares.response_commitment,
+            sats_commitment: shares.sats_commitment,
+            zero_copy: true,
+            nonce: shares.nonce,
+            base_counter: shares.base_counter,
+        };
+        let qd = [0xAA; 32];
+        let a0 = GramPredicateAttestation::new(base_tb, qd, 4, 16, true, None);
+        let mut tb_nonce = base_tb;
+        tb_nonce.nonce[0] ^= 1;
+        let a_nonce = GramPredicateAttestation::new(tb_nonce, qd, 4, 16, true, None);
+        let mut tb_ctr = base_tb;
+        tb_ctr.base_counter += 1;
+        let a_ctr = GramPredicateAttestation::new(tb_ctr, qd, 4, 16, true, None);
+        let mut tb_mode = base_tb;
+        tb_mode.zero_copy = false;
+        let a_mode = GramPredicateAttestation::new(tb_mode, qd, 4, 16, true, None);
+        assert_ne!(a0.attestation_digest, a_nonce.attestation_digest);
+        assert_ne!(a0.attestation_digest, a_ctr.attestation_digest);
+        assert_ne!(a0.attestation_digest, a_mode.attestation_digest);
+    }
+
+    /// 10. M1 regression test: `BoundedDfaOrPointerPathQuery` rejects `start_ptr >= logical_len`
+    ///     in the clear AND obliviously blocks padding ghost words (`logical_len <= idx < n_pad`)
+    ///     from firing transitions, accumulating payload, or accepting.
+    #[test]
+    fn dfa_rejects_out_of_range_start_ptr_and_padding_ghost_nodes() {
+        let n = 10usize; // non-power-of-two -> n_pad = 16, padding slots 10..16!
+        let mut prg = Prg::from_os();
+        let sats0 = prg.seed();
+        let mut nonce = [0u8; 12];
+        prg.fill(&mut nonce);
+
+        // Compute the exact raw ChaCha20 keystream word at padding index 12 (the "ghost" word that
+        // `0 ^ keystream[12]` would produce if padding reads were not blocked by `in_range`).
+        let mut ks_bytes = vec![0u8; 16 * 8];
+        chacha20::xor_keystream(&sats0, 1, &nonce, &mut ks_bytes);
+        let ghost_word = u64::from_le_bytes(ks_bytes[12 * 8..13 * 8].try_into().unwrap());
+        let (_ghost_next, ghost_tag, _ghost_payload) = BoundedDfaOrPointerPathQuery::unpack_node(ghost_word);
+
+        // Real node 0 jumps to padding index 12! Without `in_range`, hop 1 would read `ghost_word`
+        // matching `ghost_tag`, transition from state 1 -> accept state 2, and satisfy `acc >= 10`!
+        let mut plain = vec![BoundedDfaOrPointerPathQuery::pack_node(0, 0, 0); n];
+        plain[0] = BoundedDfaOrPointerPathQuery::pack_node(12, 1, 10);
+        let shares = Sats0ChaChaShares::from_plaintext_and_sats0(&plain, &sats0, &nonce, 1);
+
+        let query = BoundedDfaOrPointerPathQuery {
+            steps: 2,
+            initial_state: 0,
+            accept_state: 2,
+            min_accumulated_payload: 10,
+            rules: vec![
+                DfaTransitionRule { from_state: 0, match_tag: 1, to_state: 1, accumulate_payload: true, mark_visited_write: false },
+                DfaTransitionRule { from_state: 1, match_tag: ghost_tag, to_state: 2, accumulate_payload: false, mark_visited_write: false },
+            ],
+        };
+
+        // (a) `start_ptr >= logical_len` rejected in the clear.
+        {
+            let (mut parties, _) = two_parties();
+            let results = run_all(&mut parties, |p| {
+                let me = p.me();
+                let ks = if me == PROVER { &shares.prover_key_share } else { &shares.notary_key_share };
+                let mut gram =
+                    ConciseSats0Gram::from_sats0_chacha(p, &shares.c_tls, ks, shares.nonce, shares.base_counter, shares.sats_commitment, 4)?;
+                query.execute(&mut gram, (me == PROVER).then_some(12))
+            });
+            assert!(matches!(results[PROVER], Err(MpcError::Protocol(_))), "got {:?}", results[PROVER]);
+        }
+
+        // (b) Jumping from valid node 0 into padding slot 12 must NOT fire the ghost rule!
+        {
+            let (mut parties, _) = two_parties();
+            let res = all_ok(run_all(&mut parties, |p| {
+                let me = p.me();
+                let ks = if me == PROVER { &shares.prover_key_share } else { &shares.notary_key_share };
+                let mut gram =
+                    ConciseSats0Gram::from_sats0_chacha(p, &shares.c_tls, ks, shares.nonce, shares.base_counter, shares.sats_commitment, 4)?;
+                query.execute(&mut gram, (me == PROVER).then_some(0))
+            }))
+            .unwrap();
+            assert!(!res[PROVER].0.predicate_result, "padding ghost word at idx=12 must not fire DFA rule");
+            assert_eq!(res[PROVER].0, res[NOTARY].0);
+        }
+    }
+
+    /// 11. M3 regression test: `ConciseSats0Gram::read` and `write` reject operations once
+    ///     `ram_ops >= max_queries` with `Err(MpcError::Protocol(_))` before epoch truncation.
+    #[test]
+    fn max_queries_budget_enforced_before_epoch_truncation() {
+        let mut prg = Prg::from_os();
+        let plain: Vec<u64> = (0..16).map(|i| 0x9900 + i as u64).collect();
+        let sats0 = prg.seed();
+        let mut nonce = [0u8; 12];
+        prg.fill(&mut nonce);
+        let shares = Sats0ChaChaShares::from_plaintext_and_sats0(&plain, &sats0, &nonce, 1);
+
+        let (mut parties, _) = two_parties();
+        let results = all_ok(run_all(&mut parties, |p| {
+            let me = p.me();
+            let ks = if me == PROVER { &shares.prover_key_share } else { &shares.notary_key_share };
+            let mut gram = ConciseSats0Gram::from_sats0_chacha(p, &shares.c_tls, ks, shares.nonce, shares.base_counter, shares.sats_commitment, 2)?;
+            let d = gram.addr_bits();
+            let idx = gram.input_word(PROVER, d, (me == PROVER).then_some(3))?;
+            let val = gram.input_word(PROVER, WORD_BITS, (me == PROVER).then_some(0x1234))?;
+            let act = gram.input_word(PROVER, 1, (me == PROVER).then_some(1))?[0];
+            gram.write(&idx, &val, act)?; // op 1 of 2
+            let w = gram.read(&idx)?; // op 2 of 2
+            assert_eq!(gram.open_u64(&w)?, 0x1234);
+            // Both a 3rd write and a 3rd read must fail with `MpcError::Protocol`.
+            let err_wr = gram.write(&idx, &val, act).unwrap_err();
+            let err_rd = gram.read(&idx).err().expect("3rd read must fail");
+            assert!(matches!(err_wr, MpcError::Protocol(_)), "got {err_wr:?}");
+            assert!(matches!(err_rd, MpcError::Protocol(_)), "got {err_rd:?}");
+            Ok(())
+        }));
+        results.unwrap();
     }
 }
