@@ -113,11 +113,12 @@ feeds programs deployed beside these):
 | registry sentry | `BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL` |
 | DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY` at `2.31.77.40:47910` (TCP) |
 
 The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
 stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address). It
-serves any host, at most four sessions at once, for the stock seat fee (67 test DREGG, 91 under the response check,
+serves any host, at most four sessions at once, for the stock seat fee (67 test DREGG; under the response check 108
+declaring ChaCha20-Poly1305 or 86 declaring AES-128-GCM,
 more for longer templates, more requests or larger response limits: `ask` prints the sum before it signs). Whatever
 it sees is what any seat sees (DESIGN.md); the response of a request you make becomes public on-chain.
 
@@ -133,7 +134,7 @@ pqtlsn-sol init --cluster devnet --keypair me.json
 # The demo seat goes into the profile: its account and where it listens.
 cat >> "$PQTLSN_SOL_HOME/profiles.toml" <<'END'
 [devnet.seats.demo]
-account = "ALaZpGNzPMrX2veKQutKpouriJhd3btEAVD8zjS3fLUL"
+account = "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY"
 tcp = "2.31.77.40:47910"
 END
 pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo

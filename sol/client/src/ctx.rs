@@ -139,24 +139,128 @@ impl Ctx {
         out: &crate::out::Out,
     ) -> Res<(Address, Option<pqtlsn_sol_seat::soltx::Instruction>)> {
         use crate::out::b58;
+        let mint = self.mint()?;
         let t = self.token_of(owner)?;
+        let is_ata = t == crate::associated_token(owner, &mint);
         match self.chain.account(&t)? {
             Some(a) if a.owner == crate::TOKEN_2022 => Ok((t, None)),
-            Some(a) => Err(format!("the {who}'s DREGG account {} is owned by {} and not by the token program", b58(&t), b58(&a.owner))),
-            None if t == crate::associated_token(owner, &self.mint()?) => {
+            Some(a) if is_ata && a.owner == crate::SYSTEM && a.data.is_empty() => {
                 out.note(format!(
                     "creating the {who}'s DREGG account {} (the associated account of {}), its rent paid by {}",
                     b58(&t),
                     b58(owner),
                     b58(payer)
                 ));
-                Ok((t, Some(crate::create_associated_token(payer, owner, &self.mint()?))))
+                Ok((t, Some(crate::create_associated_token(payer, owner, &mint))))
+            }
+            Some(a) => Err(format!("the {who}'s DREGG account {} is owned by {} and not by the token program", b58(&t), b58(&a.owner))),
+            None if is_ata => {
+                out.note(format!(
+                    "creating the {who}'s DREGG account {} (the associated account of {}), its rent paid by {}",
+                    b58(&t),
+                    b58(owner),
+                    b58(payer)
+                ));
+                Ok((t, Some(crate::create_associated_token(payer, owner, &mint))))
             }
             None => Err(format!(
                 "the {who}'s DREGG account {} (the profile's \"token\") does not exist at {} commitment",
                 b58(&t),
                 self.chain.commitment()
             )),
+        }
+    }
+
+    /// `owner`'s DREGG account to receive a program payout or bond refund (`Reopen`, `Settle`,
+    /// `CloseRequest`): uses [`Ctx::token_of`] when it already takes a plain Token-2022 transfer
+    /// ([`crate::token::account_takes`]) or creates the associated account if missing/empty; when
+    /// the account exists on-chain but refuses plain CPI transfers (for instance because `owner`
+    /// enabled Token-2022 `MemoTransfer` / `CpiGuard` or the account is frozen), falls back to a
+    /// clean 165-byte deterministic auxiliary Token-2022 account owned by `owner` (created via
+    /// `Transfer` + `AllocateWithSeed` + `InitializeAccount3` with `payer` as base and rent payer,
+    /// or reused if already present and clean).
+    pub fn payout_token_to(
+        &self,
+        who: &str,
+        owner: &Address,
+        payer: &Address,
+        out: &crate::out::Out,
+    ) -> Res<(Address, Vec<pqtlsn_sol_seat::soltx::Instruction>)> {
+        use crate::out::b58;
+        let mint = self.mint()?;
+        let t = self.token_of(owner)?;
+        let is_ata = t == crate::associated_token(owner, &mint);
+        match self.chain.account(&t)? {
+            Some(a) if crate::token::account_takes(&a.owner, &a.data, &mint, owner) => Ok((t, Vec::new())),
+            None if is_ata => {
+                out.note(format!(
+                    "creating the {who}'s DREGG account {} (the associated account of {}), its rent paid by {}",
+                    b58(&t),
+                    b58(owner),
+                    b58(payer)
+                ));
+                Ok((t, vec![crate::create_associated_token(payer, owner, &mint)]))
+            }
+            Some(a) if is_ata && a.owner == crate::SYSTEM && a.data.is_empty() => {
+                out.note(format!(
+                    "creating the {who}'s DREGG account {} (the associated account of {}), its rent paid by {}",
+                    b58(&t),
+                    b58(owner),
+                    b58(payer)
+                ));
+                Ok((t, vec![crate::create_associated_token(payer, owner, &mint)]))
+            }
+            None => Err(format!(
+                "the {who}'s DREGG account {} (the profile's \"token\") does not exist at {} commitment",
+                b58(&t),
+                self.chain.commitment()
+            )),
+            Some(_) => {
+                for attempt in 0..crate::token::AUX_TOKEN_ATTEMPTS {
+                    let (aux, seed) = crate::token::aux_address(payer, owner, &mint, attempt);
+                    match self.chain.account(&aux)? {
+                        Some(a) if crate::token::account_takes(&a.owner, &a.data, &mint, owner) => {
+                            out.note(format!(
+                                "the {who}'s DREGG account {} does not take a plain transfer (e.g. MemoTransfer or frozen); reusing clean auxiliary DREGG account {} owned by {}",
+                                b58(&t),
+                                b58(&aux),
+                                b58(owner)
+                            ));
+                            return Ok((aux, Vec::new()));
+                        }
+                        None => {
+                            let rent = self.chain.rent_exempt(crate::token::ACCOUNT_LEN)?;
+                            out.note(format!(
+                                "the {who}'s DREGG account {} does not take a plain transfer (e.g. MemoTransfer or frozen); creating clean auxiliary DREGG account {} owned by {}, its rent paid by {}",
+                                b58(&t),
+                                b58(&aux),
+                                b58(owner),
+                                b58(payer)
+                            ));
+                            return Ok((aux, crate::token::create_aux_instructions(payer, &aux, &seed, owner, &mint, rent)));
+                        }
+                        Some(a) if a.owner == crate::SYSTEM && a.data.is_empty() => {
+                            let rent = self.chain.rent_exempt(crate::token::ACCOUNT_LEN)?;
+                            let need = rent.saturating_sub(a.lamports);
+                            out.note(format!(
+                                "the {who}'s DREGG account {} does not take a plain transfer (e.g. MemoTransfer or frozen); creating clean auxiliary DREGG account {} owned by {}, its rent paid by {}",
+                                b58(&t),
+                                b58(&aux),
+                                b58(owner),
+                                b58(payer)
+                            ));
+                            return Ok((aux, crate::token::create_aux_instructions(payer, &aux, &seed, owner, &mint, need)));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Err(format!(
+                    "the {who}'s DREGG account {} does not take a plain transfer and all {} auxiliary slots for {} are unavailable",
+                    b58(&t),
+                    crate::token::AUX_TOKEN_ATTEMPTS,
+                    b58(owner)
+                ))
+            }
         }
     }
 

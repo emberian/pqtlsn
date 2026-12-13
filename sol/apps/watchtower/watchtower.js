@@ -69,7 +69,7 @@ async function main() {
   C = clusterFromQuery(q, (w) => st?.wait(w));
   st = statusLine($("status"), C.rpc, { quiet: true });
   bindEndpoint($("rpc"), C);
-  endpointRow($("rpc-field"), C.url);
+  if (C.url && !C.custom) endpointRow($("rpc-field"), C.url);
   $("cluster-notice").replaceChildren(clusterBanner(C, "Devnet. Accounts change without notice. Nothing here is worth money. Research code, not audited.", h));
   if (C.custom) $("cluster-notice").classList.add("custom");
   if (C.custom && !C.entered) { customSetup($("view"), C, ["lockfile", "sentry"], h); $("create-open").hidden = true; st.set("A custom deployment: enter it below."); return; }

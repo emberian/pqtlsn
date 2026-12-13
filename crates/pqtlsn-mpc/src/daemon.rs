@@ -193,41 +193,50 @@ const MIN_RELAYED_RECORD: usize = 4 + 5 + 17;
 /// ([`Admitted::bind`]).
 #[must_use]
 pub fn session_memory(cfg: &Config) -> usize {
+    // Compute in u64 so 32-bit targets (wasm32-unknown-unknown) do not saturate `session * 110`
+    // past ~37 MiB before dividing by 100; clamp to `usize::MAX` at the end.
     let p = peak(cfg.engine);
-    let requests = usize::from(cfg.requests.max(1));
-    let mut session = p.base + p.per_byte.saturating_mul(cfg.max_request_len).saturating_mul(requests) + p.per_request * (requests - 1);
+    let requests = u64::from(cfg.requests.max(1));
+    let max_request_len = cfg.max_request_len as u64;
+    let max_response_len = cfg.max_response_len as u64;
+    let mut session = (p.base as u64)
+        .saturating_add((p.per_byte as u64).saturating_mul(max_request_len).saturating_mul(requests))
+        .saturating_add((p.per_request as u64).saturating_mul(requests - 1));
     if crate::session::may_check_response(cfg) {
-        session += p.check + p.check_per_request * (requests - 1);
+        session = session.saturating_add(p.check as u64).saturating_add((p.check_per_request as u64).saturating_mul(requests - 1));
     }
     if cfg.response_check != crate::session::ResponseCheck::Off {
-        let expected = requests * pqtlsn_wire::records::EXPECTED_RESPONSE.len();
-        let limit = usize::try_from(cfg.max_response_records).unwrap_or(usize::MAX).saturating_add(1);
-        let records = limit.min(cfg.max_response_len / MIN_RELAYED_RECORD);
+        let expected = requests.saturating_mul(pqtlsn_wire::records::EXPECTED_RESPONSE.len() as u64);
+        let limit = u64::from(cfg.max_response_records).saturating_add(1);
+        let records = limit.min(max_response_len / MIN_RELAYED_RECORD as u64);
         let past = records.saturating_sub(expected);
-        let held = past.min(p.held);
-        session = session.saturating_add(p.per_record.saturating_mul(held)).saturating_add(p.per_kept.saturating_mul(past - held));
-        session = session.saturating_add(p.per_key_update * pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES as usize);
+        let held = past.min(p.held as u64);
+        session = session.saturating_add((p.per_record as u64).saturating_mul(held)).saturating_add((p.per_kept as u64).saturating_mul(past - held));
+        session = session.saturating_add((p.per_key_update as u64).saturating_mul(u64::from(pqtlsn_wire::check::MAX_FOLLOWED_KEY_UPDATES)));
         if cfg.suite == pqtlsn_crypto::tls13::CipherSuite::Aes128GcmSha256 {
-            // The bytes of response the check holds at once: the authenticated engine one record
-            // stage's (at most [`crate::respcheck::GCM_STAGE_BYTES`], or one record of the largest
-            // size alone), the asymmetric one all of it.
             // The bytes of response the check holds at once, on top of what else the session holds
             // then ([`Peak::gcm_response_base`]): the authenticated engine one record stage's (at
             // most [`crate::respcheck::GCM_STAGE_BYTES`], or one record of the largest size alone),
             // the asymmetric one every stage's, to the proof.
-            let stage = crate::respcheck::GCM_STAGE_BYTES.max(pqtlsn_tls::record::MAX_CIPHERTEXT);
-            let bytes = if cfg.engine == Engine::Asymmetric { cfg.max_response_len } else { cfg.max_response_len.min(stage) };
-            let rest = p.gcm_response_base + p.per_request * (requests - 1) + p.per_byte.saturating_mul(cfg.max_request_len).saturating_mul(requests);
-            session = session.max(rest.saturating_add(p.gcm_per_byte.saturating_mul(bytes)));
+            let stage = crate::respcheck::GCM_STAGE_BYTES.max(pqtlsn_tls::record::MAX_CIPHERTEXT) as u64;
+            let bytes = if cfg.engine == Engine::Asymmetric { max_response_len } else { max_response_len.min(stage) };
+            let rest = (p.gcm_response_base as u64)
+                .saturating_add((p.per_request as u64).saturating_mul(requests - 1))
+                .saturating_add((p.per_byte as u64).saturating_mul(max_request_len).saturating_mul(requests));
+            session = session.max(rest.saturating_add((p.gcm_per_byte as u64).saturating_mul(bytes)));
         }
     }
-    let session = session.saturating_mul(100 + MARGIN_PCT) / 100;
+    let session = session.saturating_mul((100 + MARGIN_PCT) as u64) / 100;
     // A seat's state grows with the number of peers its authenticated bits are MAC'd to: every
     // other party; and every link it holds (to the prover and to each other seat) may be made to
     // hold its bound beyond the protocol.
-    let peers = (cfg.computing() - 1).max(1);
-    let links = cfg.mode.seats().max(1);
-    session.saturating_mul(peers).saturating_add(crate::net::LINK_HOLD * links).saturating_add(2 * cfg.max_response_len)
+    let peers = (cfg.computing() - 1).max(1) as u64;
+    let links = cfg.mode.seats().max(1) as u64;
+    let total = session
+        .saturating_mul(peers)
+        .saturating_add((crate::net::LINK_HOLD as u64).saturating_mul(links))
+        .saturating_add(max_response_len.saturating_mul(2));
+    usize::try_from(total).unwrap_or(usize::MAX)
 }
 
 /// The verdict for a session whose booking ([`session_memory`]) is larger than a notary's whole

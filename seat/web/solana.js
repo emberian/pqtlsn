@@ -126,8 +126,8 @@ let rpcId = 0;
 /** Told of each wait for an endpoint that is limiting (`say(words)`, then `say(null)` when the call
  *  goes again), so a page can show it rather than look stuck. */
 export const rpcWaiting = { say: null };
-// A public endpoint that answers 429 (api.devnet.solana.com does, under a confirmation poll) is
-// asked again after its Retry-After, else after 0.5 s doubling to 8 s (each wait jittered between
+// A public endpoint that answers 429 or 503 (api.devnet.solana.com does, under a confirmation poll)
+// is asked again after its Retry-After, else after 0.5 s doubling to 8 s (each wait jittered between
 // half and all of it, so tabs limited together do not ask again together), for up to about 40 s.
 // Every call here is safe to repeat (a sendTransaction of the same signed transaction lands at most once).
 export async function rpc(url, method, params = []) {
@@ -135,10 +135,10 @@ export async function rpc(url, method, params = []) {
   let res;
   for (let backoff = 500, waited = 0; ; backoff = Math.min(backoff * 2, 8000)) {
     res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body });
-    if (res.status !== 429 || waited >= 40000) break;
+    if ((res.status !== 429 && res.status !== 503) || waited >= 40000) break;
     const after = Number.parseInt(res.headers.get("retry-after") || "", 10);
     const wait = Number.isFinite(after) ? Math.min(after, 10) * 1000 : Math.round(backoff / 2 + (Math.random() * backoff) / 2);
-    rpcWaiting.say?.(`the RPC endpoint is rate-limiting this page (HTTP 429): retrying ${method} in ${(wait / 1000).toFixed(1)} s`);
+    rpcWaiting.say?.(`the RPC endpoint is rate-limiting this page (HTTP ${res.status}): retrying ${method} in ${(wait / 1000).toFixed(1)} s`);
     await new Promise((r) => setTimeout(r, wait));
     rpcWaiting.say?.(null);
     waited += wait;

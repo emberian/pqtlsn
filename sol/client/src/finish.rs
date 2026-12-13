@@ -16,9 +16,12 @@
 //! - the requester closes the request itself (`ask`, `request close`): that rent is its payer's.
 //!
 //! [`chore`] is the rule, a function of the account alone; the keepers run it on every round.
-//! Each party is paid into its DREGG account as [`Ctx::token_of`] names it (the profile's `token`
-//! for the profile's own key, else the owner's associated account); an associated account that
-//! does not exist yet is created in the settling transaction, paid by the sender, and said so.
+//! Each party is paid into its DREGG account as [`Ctx::payout_token_to`] resolves it (the
+//! profile's `token` for the profile's own key, else the owner's associated account); an
+//! associated account that does not exist yet is created in the settling transaction, paid by the
+//! sender, and if a party's account refuses plain Token-2022 CPI transfers (such as `MemoTransfer`
+//! or a frozen account), a clean 165-byte auxiliary Token-2022 account owned by that party is
+//! created (or reused) in the same transaction so `Reopen` and `Settle` cannot be griefed.
 
 use crate::ctx::Ctx;
 use crate::net::Landed;
@@ -494,24 +497,46 @@ pub fn settle_ixs(ctx: &Ctx, me: &Address, req: &Address, d: &[u8], out: &Out) -
     let ix = ctx.ix()?;
     let requester = key_at(d, rq::REQUESTER);
     let mut ixs = Vec::new();
-    let (requester_token, create) = ctx.token_to("requester", &requester, me, out)?;
+    let (requester_token, create) = ctx.payout_token_to("requester", &requester, me, out)?;
     ixs.extend(create);
     if d[rq::SETTLED] == 0 {
         // The serving seat and its owner, as `Commit` recorded them (the owner is paid even once
         // the seat has closed); a request never committed has neither, and the program reads no
         // seat or prover account for it (the requester's stand in).
+        let state = d[rq::STATE];
+        let settled_state = match state {
+            rq::OPEN | rq::COMMITTED => rq::EXPIRED,
+            s => s,
+        };
+        let pay = payout(d, settled_state);
+        // While RELEASED (open_finishing before the final Open concludes), the final outcome is
+        // not yet known, so prepare both worker accounts conservatively; once the outcome is
+        // known, skip creating an account for a party owed 0 DREGG.
+        let prover_paid = state == rq::RELEASED || pay.is_none_or(|p| p.prover > 0);
+        let seat_paid = state == rq::RELEASED || pay.is_none_or(|p| p.seat > 0);
         let seat = key_at(d, rq::SEAT);
         let submitter = key_at(d, rq::SUBMITTER);
         let owner = if seat == [0; 32] { requester } else { key_at(d, rq::SEAT_OWNER) };
-        let prover_token = if submitter == [0; 32] {
+        let prover_token = if submitter == [0; 32] || submitter == requester {
             requester_token
-        } else {
-            let (t, create) = ctx.token_to("prover", &submitter, me, out)?;
+        } else if prover_paid {
+            let (t, create) = ctx.payout_token_to("prover", &submitter, me, out)?;
             ixs.extend(create);
             t
+        } else {
+            ctx.token_of(&submitter)?
         };
-        let (owner_token, create) = ctx.token_to("seat owner", &owner, me, out)?;
-        ixs.extend(create);
+        let owner_token = if owner == requester {
+            requester_token
+        } else if owner == submitter {
+            prover_token
+        } else if seat_paid {
+            let (t, create) = ctx.payout_token_to("seat owner", &owner, me, out)?;
+            ixs.extend(create);
+            t
+        } else {
+            ctx.token_of(&owner)?
+        };
         ixs.push(ix.settle_to(*req, seat, prover_token, requester_token, owner_token, ix.builder_token_of(d)));
     }
     Ok((ixs, requester_token))
@@ -574,7 +599,7 @@ pub fn reopen_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) -> Res<La
     let submitter = key_at(&d, rq::SUBMITTER);
     let mut ixs = Vec::new();
     let prover_token = if rq::bond_posted(&d) == Some(true) {
-        let (t, create) = ctx.token_to("prover", &submitter, &payer.address(), out)?;
+        let (t, create) = ctx.payout_token_to("prover", &submitter, &payer.address(), out)?;
         ixs.extend(create);
         t
     } else {
@@ -625,7 +650,7 @@ pub fn close_request_as(ctx: &Ctx, payer: &Keypair, req: &Address, out: &Out) ->
     }
     let requester = key_at(&d, rq::REQUESTER);
     let mut ixs = Vec::new();
-    let (token, create) = ctx.token_to("requester", &requester, &payer.address(), out)?;
+    let (token, create) = ctx.payout_token_to("requester", &requester, &payer.address(), out)?;
     ixs.extend(create);
     ixs.extend(ix.close_settled(payer.address(), *req, &d, token).ok_or("not a request")?);
     let l = ctx.chain.send("close_request", &ixs, &[payer])?;

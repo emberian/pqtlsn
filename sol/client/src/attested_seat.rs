@@ -1036,11 +1036,16 @@ fn endpoints(templates: &[String], key: Option<&str>) -> Res<Vec<String>> {
 }
 
 /// The profile `p`'s chain at the endpoints `rpc` (the plan's, the host's key in place), its
-/// certificates checked under the roots `plan` pins.
+/// certificates checked under the roots `plan` pins, requiring every configured endpoint to
+/// answer and agree (`min_agree == rpc.len()`).
 fn chain_of(plan: &Plan, p: &Profile, rpc: &[String]) -> Res<Chain> {
     let mut keyed = p.clone();
     keyed.rpc = rpc.to_vec();
-    Ok(Chain::new(&keyed)?.with_roots(&pqtlsn_tls::webpki::Roots::Custom(plan.roots.clone())))
+    let chain = Chain::new(&keyed)?.with_roots(&pqtlsn_tls::webpki::Roots::Custom(plan.roots.clone()));
+    if chain.rpc().min_agree() != rpc.len() {
+        return Err(format!("rpc: an attested seat requires all {} endpoints to agree", rpc.len()));
+    }
+    Ok(chain)
 }
 
 /// Whether `dir` is on a tmpfs or ramfs (Linux `/proc/self/mountinfo`): the journal must be in
@@ -1901,9 +1906,16 @@ listen = "0.0.0.0:47910"
         // The key is the host's, at boot; without it the seat reads nothing.
         assert_eq!(endpoints(&plan.rpc, Some("K9")).unwrap(), ["https://mainnet.helius-rpc.com/?api-key=K9"]);
         assert!(endpoints(&plan.rpc, None).is_err());
-        // Two providers are still a plan, and say so.
-        let two = Plan::of(&image_profile(&[one, "https://rpc.example.org"], roots), "attested", Some(&image)).unwrap();
+        // Two or three providers are still a plan, say so, and require all providers to agree.
+        let two_p = image_profile(&[one, "https://rpc.example.org"], roots);
+        let two = Plan::of(&two_p, "attested", Some(&image)).unwrap();
         assert!(format!("{:?}", two.chain_view_fields()).contains("must agree"));
+        let two_rpc = endpoints(&two.rpc, Some("K9")).unwrap();
+        assert_eq!(chain_of(&two, &two_p, &two_rpc).unwrap().rpc().min_agree(), 2);
+        let three_p = image_profile(&[one, "https://rpc.example.org", "https://rpc.example.net"], roots);
+        let three = Plan::of(&three_p, "attested", Some(&image)).unwrap();
+        let three_rpc = endpoints(&three.rpc, Some("K9")).unwrap();
+        assert_eq!(chain_of(&three, &three_p, &three_rpc).unwrap().rpc().min_agree(), 3);
 
         let refused = |p: &Profile| Plan::of(p, "attested", Some(&image)).err().expect("refused");
         let with = |rpc: &[&str], roots: &[&str]| refused(&image_profile(rpc, roots));

@@ -13,8 +13,8 @@
 //!
 //! A seat reads the chain through [`ChainView`]: tests use [`FakeChain`]; a daemon uses
 //! [`RpcChain`], a JSON-RPC client of the endpoints the seat's operator chooses (each a validator
-//! on its own host, or HTTPS), every read from those that answer, the same from each of them, at
-//! `finalized` commitment.
+//! on its own host, or HTTPS), every read requiring at least `min_agree` endpoints (all configured
+//! endpoints by default) to answer and agree, at `finalized` commitment.
 //!
 //! The seat signs one [`Endorsement`] per session, with a release lock only it can open, and
 //! releases by revealing the lock's token once the request is committed with exactly that
@@ -526,14 +526,22 @@ const OWN_VERDICTS: [Verdict; 15] = [
         why: "the notary serves this prover's key only for sessions submitted by the Solana key its operator listed with it",
     },
     Verdict {
-        name: "request busy",
-        why: "the notary runs as many sessions for this request at once as it serves; the requester's own key is always served",
+        name: REQUEST_BUSY,
+        why: REQUEST_BUSY_WHY,
     },
     Verdict {
         name: REQUEST_ENDORSED,
         why: "the notary endorsed another session of this request and waits for its commitment: it serves the request again from the slot the refusal names (that endorsement's commit-by slot), or at once if the request reopens; the request's other seats are not held by it, and its requester's own key is always served",
     },
 ];
+
+/// The verdict of a session refused because this seat already runs [`MAX_SESSIONS_PER_REQUEST`]
+/// concurrent non-requester sessions for its request ([`Sessions`]).
+pub const REQUEST_BUSY: &str = "request busy";
+
+/// The reason a prover reports for [`REQUEST_BUSY`]: transient contention on the request, not a
+/// permanent failure of the request.
+pub const REQUEST_BUSY_WHY: &str = "the notary runs as many sessions for this request at once as it serves; the requester's own key is always served";
 
 /// The verdict of a session refused because this seat's endorsement of another session of its
 /// request is outstanding ([`Sessions`]): sent with the slot to come back at.
@@ -692,6 +700,12 @@ impl Book {
             }
         }
     }
+
+    /// Evict endorsements whose `commit_by` slot has passed at `finalized`, so long-lived seats do
+    /// not accumulate stale entries across resolved requests.
+    fn prune(&mut self, finalized: u64) {
+        self.endorsed.retain(|_, o| finalized < o.commit_by);
+    }
 }
 
 impl Sessions {
@@ -728,9 +742,21 @@ impl Sessions {
 
     /// The commit-by slot of this seat's endorsement for `request` at its instance and attempt
     /// `at`, if it has one that a finalized slot `finalized` has not passed (`None`: unknown).
+    /// When `finalized` is known, stale entries whose `commit_by <= finalized` are pruned.
     #[must_use]
     pub fn endorsed(&self, request: &[u8; 32], at: (u64, u32), finalized: Option<u64>) -> Option<u64> {
-        self.0.lock().ok().and_then(|b| b.outstanding(request, at, finalized))
+        let mut b = self.0.lock().ok()?;
+        if let Some(f) = finalized {
+            b.prune(f);
+        }
+        b.outstanding(request, at, finalized)
+    }
+
+    /// Evict endorsements whose `commit_by` slot has passed at `finalized`.
+    fn prune(&self, finalized: u64) {
+        if let Ok(mut b) = self.0.lock() {
+            b.prune(finalized);
+        }
     }
 
     /// Record the endorsement about to be signed for `request` (`o`, at finalized slot `finalized`),
@@ -738,6 +764,7 @@ impl Sessions {
     /// session) is never refused. Returns what the book held before, for [`Sessions::unreserve`].
     fn reserve(&self, request: [u8; 32], o: Outstanding, finalized: u64, exempt: bool) -> std::result::Result<Option<Outstanding>, u64> {
         let mut b = self.0.lock().map_err(|_| o.commit_by)?;
+        b.prune(finalized);
         if let Some(until) = b.outstanding(&request, o.at, Some(finalized)).filter(|_| !exempt) {
             return Err(until);
         }
@@ -916,11 +943,12 @@ impl DeferredSeat for ChainSeat {
         } else {
             let at = (reg.instance, reg.attempt);
             if let Some(until) = self.sessions.endorsed(&block.request, at, None) {
-                if !self.view.slot().is_ok_and(|f| f >= until) {
-                    return Err(Refusal { verdict: verdict(REQUEST_ENDORSED), until: Some(until) });
+                match self.view.slot() {
+                    Ok(f) if f >= until => self.sessions.prune(f),
+                    _ => return Err(Refusal { verdict: verdict(REQUEST_ENDORSED), until: Some(until) }),
                 }
             }
-            let (slot, before) = self.sessions.take(block.request).ok_or(verdict("request busy"))?;
+            let (slot, before) = self.sessions.take(block.request).ok_or(verdict(REQUEST_BUSY))?;
             (Some(slot), if before > 0 { CONCURRENT_PUZZLE_BITS } else { 0 })
         };
         let hold = ChainHold::new(self.clone(), block.request, reg, block.submitter, a.seat_key.to_vec(), slot, extra_bits);
@@ -2812,7 +2840,7 @@ impl Failure {
 
 /// How an answer's body ends, from its head.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Length {
     Exact(usize),
     Chunked,
@@ -2911,7 +2939,7 @@ impl Conn {
     }
 
     /// `request` sent, and its answer read as its head frames it (`Content-Length`, chunks, or
-    /// to the end of the stream).
+    /// to the end of the stream), bounded by [`MAX_RPC_HEAD`] and [`MAX_RPC_BODY`].
     fn exchange(&mut self, request: &[u8]) -> std::result::Result<Reply, Failure> {
         self.write(request).map_err(Failure::Unanswered)?;
         let mut buf = Vec::new();
@@ -2921,6 +2949,13 @@ impl Conn {
             let got = self.read().map_err(|e| if buf.is_empty() { Failure::Unanswered(e) } else { Failure::Cut(e) })?;
             let ended = match got {
                 Got::Bytes(b) => {
+                    let max_len = match framed {
+                        Some((head, _, _)) => head + MAX_RPC_BODY,
+                        None => MAX_RPC_HEAD + MAX_RPC_BODY,
+                    };
+                    if buf.len().saturating_add(b.len()) > max_len {
+                        return Err(Failure::Cut(MpcError::Malformed("validator RPC response too large")));
+                    }
                     buf.extend_from_slice(&b);
                     None
                 }
@@ -2935,6 +2970,11 @@ impl Conn {
             }
             if framed.is_none() {
                 framed = frame(&buf).map_err(Failure::Cut)?;
+                if let Some((head, _, _)) = framed {
+                    if buf.len() > head + MAX_RPC_BODY {
+                        return Err(Failure::Cut(MpcError::Malformed("validator RPC response too large")));
+                    }
+                }
             }
             let done = match (framed, ended) {
                 (Some((head, Length::Exact(n), _)), _) => buf.len() >= head + n,
@@ -2958,11 +2998,26 @@ impl Conn {
     }
 }
 
+/// Maximum bytes of an RPC HTTP response head (status line, headers, and terminating `\r\n\r\n`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_RPC_HEAD: usize = 16 * 1024;
+
+/// Maximum bytes of an RPC HTTP response body (including wire framing overhead for chunked bodies).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const MAX_RPC_BODY: usize = 8 * 1024 * 1024;
+
 /// The head of an answer, once `buf` holds all of it: its length, how its body ends, and whether
-/// its connection may carry another request (HTTP/1.1 without `Connection: close`).
+/// its connection may carry another request (HTTP/1.1 without `Connection: close`). Refuses heads
+/// over [`MAX_RPC_HEAD`] or `Content-Length` over [`MAX_RPC_BODY`].
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn frame(buf: &[u8]) -> Result<Option<(usize, Length, bool)>> {
-    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else { return Ok(None) };
+    let head_cap = buf.len().min(MAX_RPC_HEAD);
+    let Some(end) = buf[..head_cap].windows(4).position(|w| w == b"\r\n\r\n") else {
+        if buf.len() >= MAX_RPC_HEAD {
+            return Err(MpcError::Malformed("validator RPC response head too large"));
+        }
+        return Ok(None);
+    };
     let head = std::str::from_utf8(&buf[..end]).map_err(|_| MpcError::Malformed("validator RPC response"))?;
     let mut lines = head.split("\r\n");
     let status = lines.next().unwrap_or("");
@@ -2976,7 +3031,11 @@ fn frame(buf: &[u8]) -> Result<Option<(usize, Length, bool)>> {
         let Some((k, v)) = line.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
         if k.eq_ignore_ascii_case("content-length") {
-            length = Some(v.parse::<usize>().map_err(|_| MpcError::Malformed("validator RPC Content-Length"))?);
+            let n = v.parse::<usize>().map_err(|_| MpcError::Malformed("validator RPC Content-Length"))?;
+            if n > MAX_RPC_BODY {
+                return Err(MpcError::Malformed("validator RPC response too large"));
+            }
+            length = Some(n);
         } else if k.eq_ignore_ascii_case("transfer-encoding") {
             chunked |= v.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked"));
         } else if k.eq_ignore_ascii_case("connection") && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")) {
@@ -2993,12 +3052,15 @@ fn frame(buf: &[u8]) -> Result<Option<(usize, Length, bool)>> {
 }
 
 /// A [`ChainView`] over validators' JSON-RPC (`getAccountInfo` and `getSlot` at `finalized`): the
-/// distinct [`Endpoint`]s the seat's operator chooses, every account read the same from all of
-/// them. Its [`Commitment`] is a client's: what [`Self::call`]ers and the sender ([`crate::soltx`]) wait for,
-/// never what the view reads. Account addresses are base58, account data base64, both decoded here.
+/// distinct [`Endpoint`]s the seat's operator chooses, every account read requiring at least
+/// `min_agree` endpoints (all of them by default) to answer and agree. Its [`Commitment`] is a
+/// client's: what [`Self::call`]ers and the sender ([`crate::soltx`]) wait for, never what the
+/// view reads. Account addresses are base58, account data base64, both decoded here.
 pub struct RpcChain {
     pub cluster: Cluster,
     endpoints: Vec<Endpoint>,
+    /// Least number of endpoints that must answer and agree on a read (default: `endpoints.len()`).
+    min_agree: usize,
     commitment: Commitment,
     /// Per endpoint: set once it answered that its cluster's genesis hash is [`Cluster::genesis`].
     on_cluster: Vec<OnceLock<()>>,
@@ -3024,16 +3086,18 @@ const CLOCK_SYSVAR: [u8; 32] =
 const SYSVAR_OWNER: [u8; 32] =
     [6, 167, 213, 23, 24, 117, 247, 41, 199, 61, 147, 64, 143, 33, 97, 32, 6, 126, 216, 140, 118, 224, 140, 40, 127, 193, 148, 96, 0, 0, 0, 0];
 
-/// Rounds an [`RpcChain`] read is retried while the endpoints that answer disagree (they may be a
-/// slot or two apart at finalized commitment) or none answers, 400 ms apart.
+/// Rounds an [`RpcChain`] read is retried while fewer than `min_agree` endpoints answer or
+/// answering endpoints disagree (they may be a slot or two apart at finalized commitment), 400 ms
+/// apart.
 pub const AGREE_TRIES: usize = 6;
 
 impl RpcChain {
     /// Endpoints ([`Endpoint::parse`]) on distinct hosts, at least one: two paths or ports of one
     /// host, or `127.0.0.1` and `localhost`, are one source. (Two names of one machine are not
-    /// detected; the operator names independent providers.) A read goes by the endpoints that
-    /// answer it: any one suffices, and those that answer must agree. Before an endpoint's first
-    /// read it must show that its cluster is the one `cluster.genesis` names.
+    /// detected; the operator names independent providers.) By default every configured endpoint
+    /// must answer and agree (`min_agree == endpoints.len()`), so packet drops or outages against
+    /// `N - 1` endpoints never downgrade multi-RPC agreement to `1-of-N`. Before an endpoint's
+    /// first read it must show that its cluster is the one `cluster.genesis` names.
     pub fn new(cluster: Cluster, endpoints: &[&str], commitment: Commitment) -> Result<Self> {
         let endpoints = endpoints.iter().map(|e| Endpoint::parse(e.trim())).collect::<Result<Vec<_>>>()?;
         if endpoints.is_empty() || (1..endpoints.len()).any(|i| endpoints[..i].iter().any(|e| e.host() == endpoints[i].host())) {
@@ -3043,14 +3107,14 @@ impl RpcChain {
     }
 
     fn of(cluster: Cluster, endpoints: Vec<Endpoint>, commitment: Commitment) -> Self {
+        let min_agree = endpoints.len();
         let on_cluster = endpoints.iter().map(|_| OnceLock::new()).collect();
-        Self { cluster, endpoints, commitment, on_cluster, seen: AtomicU64::new(0) }
+        Self { cluster, endpoints, min_agree, commitment, on_cluster, seen: AtomicU64::new(0) }
     }
 
-    /// `read` of every endpoint that answers it, each once it showed (at its first read) that it
-    /// serves this view's cluster: an endpoint that fails (a 5xx, a dropped connection, a
-    /// timeout, a 429 past its retries) is skipped; none answering is the last failure; one that
-    /// serves another cluster fails the read ([`ANOTHER_CLUSTER`]).
+    /// `read` across every endpoint, each once it showed (at its first read) that it serves this
+    /// view's cluster: fails with [`ANOTHER_CLUSTER`] if any endpoint serves another cluster, and
+    /// fails with the last error unless at least `self.min_agree` endpoints succeed.
     fn answers<T>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<Vec<T>> {
         let mut got = Vec::new();
         let mut last = MpcError::Protocol("no RPC endpoint");
@@ -3070,7 +3134,7 @@ impl RpcChain {
                 Err(err) => last = err,
             }
         }
-        if got.is_empty() {
+        if got.len() < self.min_agree {
             return Err(last);
         }
         Ok(got)
@@ -3079,6 +3143,22 @@ impl RpcChain {
     #[must_use]
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints
+    }
+
+    /// The least number of endpoints that must answer and agree on a read (default: all of them).
+    #[must_use]
+    pub const fn min_agree(&self) -> usize {
+        self.min_agree
+    }
+
+    /// Require at least `min_agree` endpoints (`1..=endpoints.len()`) to answer and agree on every
+    /// read; the default is `endpoints.len()` (every configured endpoint).
+    pub fn with_min_agree(mut self, min_agree: usize) -> Result<Self> {
+        if min_agree == 0 || min_agree > self.endpoints.len() {
+            return Err(MpcError::Refused("min_agree must be between 1 and the number of RPC endpoints"));
+        }
+        self.min_agree = min_agree;
+        Ok(self)
     }
 
     /// The commitment a client's reads and sends wait for (not the [`ChainView`]'s: `finalized`).
@@ -3095,10 +3175,10 @@ impl RpcChain {
     }
 
     /// The cluster's time (the Clock sysvar's `unix_timestamp`, the validators' stake-weighted
-    /// estimate) at the view's commitment, read from the endpoints that answer: the earliest of
-    /// their answers, refused if they are more than [`CHAIN_TIME_SPREAD`] seconds apart (endpoints a
-    /// slot or two apart differ by a second or so; a further spread is a lying endpoint). What a TD
-    /// uses to bound the clock its host gives it.
+    /// estimate) at the view's commitment, read from at least `min_agree` endpoints: the earliest
+    /// of their answers, refused if they are more than [`CHAIN_TIME_SPREAD`] seconds apart
+    /// (endpoints a slot or two apart differ by a second or so; a further spread is a lying
+    /// endpoint). What a TD uses to bound the clock its host gives it.
     pub fn chain_time(&self) -> Result<i64> {
         let t = self.answers(|e| {
             let d = e.owned_by(&CLOCK_SYSVAR, &SYSVAR_OWNER, self.commitment)?.1.ok_or(MpcError::Malformed("no Clock sysvar"))?;
@@ -3121,9 +3201,10 @@ impl RpcChain {
         d.as_deref().and_then(pqtlsn_sol_wire::attest::newest_slot_hash).ok_or(MpcError::Malformed("the SlotHashes sysvar"))
     }
 
-    /// `read` from the endpoints that answer ([`Self::answers`]) until those that do give the
-    /// same value. A round in which none answers, or those that answer disagree, is asked again: a
-    /// read fails only once every round did, with the last round's error.
+    /// `read` from at least `min_agree` endpoints ([`Self::answers`]) until every answering
+    /// endpoint gives the same value. A round with fewer than `min_agree` answers, or where
+    /// answering endpoints disagree, is asked again: a read fails only once every round did, with
+    /// the last round's error.
     fn agree<T: PartialEq>(&self, read: impl Fn(&Endpoint) -> Result<T>) -> Result<T> {
         let mut last = MpcError::Refused("the RPC endpoints disagree about the chain");
         for round in 0..AGREE_TRIES {
@@ -3141,22 +3222,66 @@ impl RpcChain {
     }
 }
 
-/// The value of the first `"key":` in `json` that is a string, or a number; enough for the two
-/// fixed responses read here.
-fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let i = json.find(&format!("\"{key}\":"))? + key.len() + 3;
-    let rest = json[i..].trim_start();
-    if let Some(s) = rest.strip_prefix('"') {
-        return Some(&s[..s.find('"')?]);
+/// Parse a JSON-RPC 2.0 reply and extract its `"result"` field, rejecting JSON-RPC `"error"`
+/// objects before inspecting any result fields.
+fn rpc_result(resp: &str) -> Result<serde_json::Value> {
+    let mut reply: serde_json::Value = serde_json::from_str(resp).map_err(|_| MpcError::Malformed("validator RPC response"))?;
+    if reply.get("error").is_some_and(|e| !e.is_null()) {
+        return Err(MpcError::Protocol("validator RPC error"));
     }
-    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-    Some(&rest[..end])
+    reply.as_object_mut().and_then(|o| o.remove("result")).ok_or(MpcError::Malformed("validator RPC result"))
 }
 
 impl Endpoint {
-    /// The slot of the root an answer was read at (`context.slot`).
-    fn root(resp: &str) -> Result<u64> {
-        json_field(resp, "slot").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC context slot"))
+    /// The slot of the root an answer was read at (`result.context.slot`).
+    fn root(result: &serde_json::Value) -> Result<u64> {
+        result.get("context").and_then(|c| c.get("slot")).and_then(serde_json::Value::as_u64).ok_or(MpcError::Malformed("validator RPC context slot"))
+    }
+
+    /// Parse a `getAccountInfo` JSON-RPC reply for an account owned by `owner`.
+    fn parse_owned_by(resp: &str, owner: &[u8; 32]) -> Result<(u64, Option<Vec<u8>>)> {
+        let result = rpc_result(resp)?;
+        let root = Self::root(&result)?;
+        let value = result.get("value").ok_or(MpcError::Malformed("validator RPC account"))?;
+        if value.is_null() {
+            return Ok((root, None));
+        }
+        let got = value.get("owner").and_then(serde_json::Value::as_str).ok_or(MpcError::Malformed("validator RPC account"))?;
+        if got != base58(owner) {
+            return Ok((root, None));
+        }
+        let pair = value.get("data").and_then(serde_json::Value::as_array).ok_or(MpcError::Malformed("validator RPC account data"))?;
+        if pair.len() != 2 {
+            return Err(MpcError::Malformed("validator RPC account data"));
+        }
+        let (Some(encoded), Some("base64")) = (pair[0].as_str(), pair[1].as_str()) else {
+            return Err(MpcError::Malformed("validator RPC account data"));
+        };
+        let data = pqtlsn_crypto::base64_decode(encoded.as_bytes()).ok_or(MpcError::Malformed("validator RPC base64"))?;
+        Ok((root, Some(data)))
+    }
+
+    /// Parse a `getAccountInfo` JSON-RPC reply for the account's owner.
+    fn parse_owner_of(resp: &str) -> Result<(u64, Option<[u8; 32]>)> {
+        let result = rpc_result(resp)?;
+        let root = Self::root(&result)?;
+        let value = result.get("value").ok_or(MpcError::Malformed("validator RPC account"))?;
+        if value.is_null() {
+            return Ok((root, None));
+        }
+        let got = value.get("owner").and_then(serde_json::Value::as_str).ok_or(MpcError::Malformed("validator RPC account"))?;
+        let owner = base58_decode(got).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC account owner"))?;
+        Ok((root, Some(owner)))
+    }
+
+    /// Parse a `getSlot` JSON-RPC reply.
+    fn parse_slot(resp: &str) -> Result<u64> {
+        rpc_result(resp)?.as_u64().ok_or(MpcError::Malformed("validator RPC slot"))
+    }
+
+    /// Parse a `getGenesisHash` JSON-RPC reply.
+    fn parse_genesis_hash(resp: &str) -> Result<[u8; 32]> {
+        rpc_result(resp)?.as_str().and_then(base58_decode).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC genesis hash"))
     }
 
     /// The root the read was at, and the data of `address` at `commitment` if it exists and
@@ -3167,20 +3292,7 @@ impl Endpoint {
             base58(address),
             commitment.rpc()
         );
-        let resp = self.call(&body)?;
-        let root = Self::root(&resp)?;
-        if resp.contains(r#""value":null"#) {
-            return Ok((root, None));
-        }
-        let got = json_field(&resp, "owner").ok_or(MpcError::Malformed("validator RPC account"))?;
-        if got != base58(owner) {
-            return Ok((root, None));
-        }
-        // `"data":["<base64>","base64"]`
-        let i = resp.find(r#""data":[""#).ok_or(MpcError::Malformed("validator RPC account data"))? + 9;
-        let end = resp[i..].find('"').ok_or(MpcError::Malformed("validator RPC account data"))?;
-        let data = pqtlsn_crypto::base64_decode(&resp.as_bytes()[i..i + end]).ok_or(MpcError::Malformed("validator RPC base64"))?;
-        Ok((root, Some(data)))
+        Self::parse_owned_by(&self.call(&body)?, owner)
     }
 
     /// The root the read was at, and the owner of the account at `address` if one is there.
@@ -3190,29 +3302,22 @@ impl Endpoint {
             base58(address),
             commitment.rpc()
         );
-        let resp = self.call(&body)?;
-        let root = Self::root(&resp)?;
-        if resp.contains(r#""value":null"#) {
-            return Ok((root, None));
-        }
-        let got = json_field(&resp, "owner").ok_or(MpcError::Malformed("validator RPC account"))?;
-        let owner = base58_decode(got).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC account owner"))?;
-        Ok((root, Some(owner)))
+        Self::parse_owner_of(&self.call(&body)?)
     }
 
     fn slot(&self, commitment: Commitment) -> Result<u64> {
         let resp = self.call(&format!(r#"{{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{{"commitment":"{}"}}]}}"#, commitment.rpc()))?;
-        json_field(&resp, "result").and_then(|s| s.parse().ok()).ok_or(MpcError::Malformed("validator RPC slot"))
+        Self::parse_slot(&resp)
     }
 
     fn genesis_hash(&self) -> Result<[u8; 32]> {
         let resp = self.call(r#"{"jsonrpc":"2.0","id":1,"method":"getGenesisHash"}"#)?;
-        json_field(&resp, "result").and_then(base58_decode).and_then(|v| v.try_into().ok()).ok_or(MpcError::Malformed("validator RPC genesis hash"))
+        Self::parse_genesis_hash(&resp)
     }
 }
 
 impl RpcChain {
-    /// The genesis hash the endpoints that answer report (`getGenesisHash`), the same from each,
+    /// The genesis hash all configured endpoints report (`getGenesisHash`), the same from each,
     /// for an operator that names only the endpoints. A seat that must not trust its RPCs for the
     /// cluster pins it instead.
     pub fn genesis_hash(endpoints: &[&str]) -> Result<[u8; 32]> {
@@ -3220,10 +3325,12 @@ impl RpcChain {
         let mut last = MpcError::Protocol("no RPC endpoint");
         for round in 0..AGREE_TRIES {
             let got: Vec<[u8; 32]> = view.endpoints.iter().filter_map(|e| e.genesis_hash().map_err(|err| last = err).ok()).collect();
-            match got.first() {
-                Some(g) if got.iter().all(|x| x == g) => return Ok(*g),
-                Some(_) => last = MpcError::Refused("the RPC endpoints disagree about the chain"),
-                None => {}
+            if got.len() >= view.min_agree {
+                match got.first() {
+                    Some(g) if got.iter().all(|x| x == g) => return Ok(*g),
+                    Some(_) => last = MpcError::Refused("the RPC endpoints disagree about the chain"),
+                    None => {}
+                }
             }
             if round + 1 < AGREE_TRIES {
                 sleep(Duration::from_millis(400));
@@ -3238,8 +3345,8 @@ impl ChainView for RpcChain {
         self.cluster
     }
 
-    /// The account as the endpoints that answer agree it is, each answer read at a root at or
-    /// past every slot this view gave ([`RpcChain::seen`]).
+    /// The account as at least `min_agree` endpoints (all of them by default) agree it is, each
+    /// answer read at a root at or past every slot this view gave ([`RpcChain::seen`]).
     fn account(&self, address: &[u8; 32]) -> Result<Option<Vec<u8>>> {
         let seen = self.seen.load(Ordering::SeqCst);
         self.agree(|e| match e.owned_by(address, &self.cluster.program_id, Commitment::Finalized)? {
@@ -3256,7 +3363,8 @@ impl ChainView for RpcChain {
         })
     }
 
-    /// The lowest finalized slot the endpoints that answer report.
+    /// The lowest finalized slot reported across at least `min_agree` endpoints (all of them by
+    /// default).
     fn slot(&self) -> Result<u64> {
         let s = self.answers(|e| e.slot(Commitment::Finalized))?.into_iter().min().ok_or(MpcError::Protocol("no RPC endpoint"))?;
         self.seen.fetch_max(s, Ordering::SeqCst);
@@ -3567,14 +3675,14 @@ mod tests {
         addr
     }
 
-    /// GLM R1: a seat reads the chain by the endpoints that answer. One of two endpoints down
-    /// (nothing listens), or failing every slot read, blinds nothing: the slot is the lowest an
-    /// answering endpoint gives, an account what the answering endpoints agree on. Two that
-    /// answer and disagree are still refused. And an account answer read at a root older than a
-    /// slot the view already gave is not taken (fix 5: the account read follows the slot read,
-    /// whichever endpoints answer them), so it cannot pass for "not committed by that slot".
+    /// Multi-RPC agreement never silently downgrades to `1-of-N`: by default every configured
+    /// endpoint must answer and agree (`min_agree == endpoints.len()`). If 2 of 3 endpoints fail,
+    /// close, or return 500 while 1 rogue endpoint returns a forged finalized `COMMITTED` account,
+    /// `account()`, `owner()`, and `slot()` all return `Err`. An explicit `(t, N)` threshold via
+    /// `with_min_agree` still rejects stale roots (`BEHIND`) and any disagreement among answering
+    /// endpoints.
     #[test]
-    fn an_endpoint_outage_does_not_blind_the_seat() {
+    fn multi_rpc_agreement_never_downgrades_to_one_of_n() {
         let g = [3; 32];
         let view = |eps: &[&String]| {
             RpcChain::of(
@@ -3583,32 +3691,145 @@ mod tests {
                 Commitment::Finalized,
             )
         };
-        let up = validator(g, Some(100), Some((100, None)));
+        let up1 = validator(g, Some(100), Some((100, None)));
+        let up2 = validator(g, Some(100), Some((100, None)));
         let down = {
             let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().to_string()
         };
-        for eps in [[&up, &down], [&down, &up]] {
+        let failing_500 = validator(g, None, None);
+
+        // Build a valid-looking finalized COMMITTED request account served by 1 rogue endpoint.
+        let mut forged = vec![0u8; request::HEAD_LEN];
+        forged[..8].copy_from_slice(&request::MAGIC);
+        forged[request::STATE] = request::COMMITTED;
+        forged[request::SEAT..request::SEAT + 32].copy_from_slice(&[9; 32]);
+        forged[request::RELEASE_LOCK..request::RELEASE_LOCK + 32].copy_from_slice(&[7; 32]);
+        forged[request::COMMIT_BY..request::COMMIT_BY + 8].copy_from_slice(&500u64.to_le_bytes());
+        assert!(Registration::read(&forged).is_some_and(|r| r.committed()));
+        let forged_static: &'static [u8] = Box::leak(forged.clone().into_boxed_slice());
+        let rogue = validator(g, Some(100), Some((100, Some(forged_static))));
+
+        // Control: the rogue endpoint alone produces a valid COMMITTED account (what 1-of-3 would
+        // have accepted before the fix).
+        let solo = view(&[&rogue]);
+        assert_eq!(solo.min_agree(), 1);
+        assert_eq!(ChainView::account(&solo, &[2; 32]), Ok(Some(forged.clone())));
+
+        // 3-endpoint RpcChain with 2 failing endpoints (connection refused + HTTP 500) and 1 rogue
+        // endpoint returning COMMITTED: MUST refuse every read.
+        for eps in [[&down, &failing_500, &rogue], [&rogue, &down, &failing_500]] {
             let v = view(&eps);
-            assert_eq!(ChainView::slot(&v), Ok(100), "{eps:?}");
-            assert_eq!(ChainView::account(&v, &[2; 32]), Ok(None), "{eps:?}");
-            assert_eq!(ChainView::owner(&v, &[2; 32]), Ok(None), "{eps:?}");
+            assert_eq!(v.min_agree(), 3);
+            assert!(ChainView::slot(&v).is_err(), "1-of-3 slot must fail: {eps:?}");
+            assert!(ChainView::account(&v, &[2; 32]).is_err(), "1-of-3 COMMITTED account must fail: {eps:?}");
+            assert!(ChainView::owner(&v, &[2; 32]).is_err(), "1-of-3 owner must fail: {eps:?}");
         }
-        // The second endpoint answers no slot, and accounts from a root ten slots behind: after
-        // the view read slot 100, its account (which shows one) is not taken; the first's is.
+
+        // 2-endpoint default (2-of-2): one endpoint down or behind refuses the read.
+        for eps in [[&up1, &down], [&down, &up1]] {
+            let v = view(&eps);
+            assert!(ChainView::slot(&v).is_err(), "{eps:?}");
+            assert!(ChainView::account(&v, &[2; 32]).is_err(), "{eps:?}");
+            assert!(ChainView::owner(&v, &[2; 32]).is_err(), "{eps:?}");
+        }
         let behind = validator(g, None, Some((90, Some(b"an account"))));
-        let v = view(&[&up, &behind]);
-        assert_eq!(ChainView::slot(&v), Ok(100));
-        assert_eq!(ChainView::account(&v, &[2; 32]), Ok(None), "the answer behind the slot is not taken");
+        let v = view(&[&up1, &behind]);
+        assert!(ChainView::slot(&v).is_err(), "2-of-2 refuses when one endpoint fails slot");
+        assert!(ChainView::account(&v, &[2; 32]).is_err(), "2-of-2 refuses disagreement");
+
+        // Explicit 2-of-3 threshold: 2 agreeing endpoints tolerate 1 down or behind, while 1-of-3
+        // still fails and a stale root behind `seen` is never taken.
+        let v23_down = view(&[&up1, &up2, &down]).with_min_agree(2).unwrap();
+        assert_eq!(ChainView::slot(&v23_down), Ok(100));
+        assert_eq!(ChainView::account(&v23_down, &[2; 32]), Ok(None));
+        let v23_behind = view(&[&up1, &up2, &behind]).with_min_agree(2).unwrap();
+        assert_eq!(ChainView::slot(&v23_behind), Ok(100));
+        assert_eq!(ChainView::account(&v23_behind, &[2; 32]), Ok(None), "the answer behind the slot is not taken");
+        let v23_one_survivor = view(&[&rogue, &down, &failing_500]).with_min_agree(2).unwrap();
+        assert!(ChainView::account(&v23_one_survivor, &[2; 32]).is_err(), "1-of-3 still fails under min_agree=2");
+
+        // Invalid thresholds are refused.
+        assert!(view(&[&up1, &up2]).with_min_agree(0).is_err());
+        assert!(view(&[&up1, &up2]).with_min_agree(3).is_err());
+
         // Both at or past the slot, and disagreeing: refused.
         let other = validator(g, Some(100), Some((100, Some(b"an account"))));
-        let v = view(&[&up, &other]);
+        let v = view(&[&up1, &other]);
         assert_eq!(ChainView::slot(&v), Ok(100));
         assert_eq!(ChainView::account(&v, &[2; 32]), Err(MpcError::Refused("the RPC endpoints disagree about the chain")));
         // Alone, its answer is the view's.
         assert_eq!(ChainView::account(&view(&[&other]), &[2; 32]), Ok(Some(b"an account".to_vec())));
         // Nothing answering is an error, not an empty view.
         assert!(ChainView::slot(&view(&[&down])).is_err() && ChainView::account(&view(&[&down]), &[2; 32]).is_err());
+    }
+
+    /// F-03: `frame()` and `Conn::exchange()` bound HTTP response heads (`MAX_RPC_HEAD`) and
+    /// bodies (`MAX_RPC_BODY`) across `Content-Length`, chunked transfer encoding, and endless
+    /// headers so a streaming rogue RPC cannot OOM a swapless TDX guest.
+    #[test]
+    fn rpc_http_responses_are_bounded_against_oom() {
+        use std::io::{Read, Write};
+        // Direct framing boundary checks.
+        let ok_cl = format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX_RPC_BODY}\r\n\r\n");
+        assert!(frame(ok_cl.as_bytes()).unwrap().is_some());
+        let too_big_cl = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", MAX_RPC_BODY + 1);
+        assert_eq!(frame(too_big_cl.as_bytes()).unwrap_err(), MpcError::Malformed("validator RPC response too large"));
+        let max_usize_cl = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", usize::MAX);
+        assert_eq!(frame(max_usize_cl.as_bytes()).unwrap_err(), MpcError::Malformed("validator RPC response too large"));
+        let exact_head = {
+            let prefix = b"HTTP/1.1 200 OK\r\nX-Pad: ";
+            let mut h = prefix.to_vec();
+            h.resize(MAX_RPC_HEAD - 4, b'a');
+            h.extend_from_slice(b"\r\n\r\n");
+            h
+        };
+        assert_eq!(exact_head.len(), MAX_RPC_HEAD);
+        assert!(frame(&exact_head).unwrap().is_some());
+        let endless_head = vec![b'a'; MAX_RPC_HEAD];
+        assert_eq!(frame(&endless_head).unwrap_err(), MpcError::Malformed("validator RPC response head too large"));
+
+        // Live loopback checks: oversized Content-Length, oversized chunked body, and endless head.
+        let serve_once = |write_resp: Box<dyn FnOnce(&mut std::net::TcpStream) + Send>| -> Result<String> {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap().to_string();
+            let h = std::thread::spawn(move || {
+                let (mut s, _) = l.accept().unwrap();
+                let mut req = [0u8; 4096];
+                let _ = s.read(&mut req);
+                write_resp(&mut s);
+            });
+            let res = Endpoint::parse(&addr).unwrap().call(r#"{"jsonrpc":"2.0","id":1,"method":"getSlot"}"#);
+            let _ = h.join();
+            res
+        };
+
+        // 1. Oversized Content-Length rejected immediately without reading body.
+        let r = serve_once(Box::new(|s| {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_RPC_BODY + 1);
+        }));
+        assert_eq!(r.unwrap_err(), MpcError::Malformed("validator RPC response too large"));
+
+        // 2. Streaming chunked body exceeding MAX_RPC_BODY rejected before OOM.
+        let r = serve_once(Box::new(|s| {
+            let _ = write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            let chunk_data = vec![b'x'; 64 * 1024];
+            let chunk_head = format!("{:x}\r\n", chunk_data.len());
+            for _ in 0..=(MAX_RPC_BODY / chunk_data.len() + 2) {
+                if s.write_all(chunk_head.as_bytes()).is_err() || s.write_all(&chunk_data).is_err() || s.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            }
+        }));
+        assert_eq!(r.unwrap_err(), MpcError::Malformed("validator RPC response too large"));
+
+        // 3. Endless header stream exceeding MAX_RPC_HEAD rejected.
+        let r = serve_once(Box::new(|s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nX-Pad: ");
+            let pad = vec![b'a'; MAX_RPC_HEAD + 1024];
+            let _ = s.write_all(&pad);
+        }));
+        assert_eq!(r.unwrap_err(), MpcError::Malformed("validator RPC response head too large"));
     }
 
     /// A seat reads only at `finalized`, whatever commitment its chain's client side was built
@@ -3755,7 +3976,80 @@ mod tests {
         let token22 = base58_decode("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").unwrap();
         assert_eq!(token22.len(), 32);
         assert_eq!(base58(&token22), "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
-        assert_eq!(json_field(r#"{"result":12345,"id":1}"#, "result"), Some("12345"));
+
+        // Pretty-printed / whitespace-formatted JSON-RPC replies (F-06).
+        let owner = [0x11; 32];
+        let other_owner = [0x22; 32];
+        let genesis = [0x33; 32];
+        let pretty_slot = "{\n  \"jsonrpc\" : \"2.0\",\n  \"id\" : 1,\n  \"result\" : 12345\n}";
+        assert_eq!(Endpoint::parse_slot(pretty_slot), Ok(12345));
+
+        let pretty_genesis = format!("{{\n  \"jsonrpc\": \"2.0\",\n  \"result\": \"{}\",\n  \"id\": 1\n}}", base58(&genesis));
+        assert_eq!(Endpoint::parse_genesis_hash(&pretty_genesis), Ok(genesis));
+
+        let pretty_null =
+            "{\n  \"jsonrpc\": \"2.0\",\n  \"result\": {\n    \"context\": { \"slot\" : 77 },\n    \"value\": null\n  },\n  \"id\": 1\n}";
+        assert_eq!(Endpoint::parse_owned_by(pretty_null, &owner), Ok((77, None)));
+        assert_eq!(Endpoint::parse_owner_of(pretty_null), Ok((77, None)));
+
+        let payload = b"hello world";
+        let pretty_account = format!(
+            "{{\n  \"jsonrpc\": \"2.0\",\n  \"result\": {{\n    \"context\": {{ \"slot\": 88 }},\n    \"value\": {{\n      \"data\": [ \"{}\", \"base64\" ],\n      \"owner\": \"{}\",\n      \"lamports\": 1\n    }}\n  }},\n  \"id\": 1\n}}",
+            pqtlsn_crypto::base64(payload),
+            base58(&owner)
+        );
+        assert_eq!(Endpoint::parse_owned_by(&pretty_account, &owner), Ok((88, Some(payload.to_vec()))));
+        assert_eq!(Endpoint::parse_owned_by(&pretty_account, &other_owner), Ok((88, None)));
+        assert_eq!(Endpoint::parse_owner_of(&pretty_account), Ok((88, Some(owner))));
+
+        // JSON-RPC error objects are rejected first, even when their message contains substrings
+        // like `"value":null` or `"slot":100`.
+        let err_reply = r#"{"jsonrpc": "2.0", "error": {"code": -32005, "message": "rate limited \"slot\":100 \"value\":null"}, "id": 1}"#;
+        assert_eq!(Endpoint::parse_slot(err_reply), Err(MpcError::Protocol("validator RPC error")));
+        assert_eq!(Endpoint::parse_genesis_hash(err_reply), Err(MpcError::Protocol("validator RPC error")));
+        assert_eq!(Endpoint::parse_owned_by(err_reply, &owner), Err(MpcError::Protocol("validator RPC error")));
+        assert_eq!(Endpoint::parse_owner_of(err_reply), Err(MpcError::Protocol("validator RPC error")));
+
+        // Wrong encoding tag is refused instead of misdecoded.
+        let wrong_enc = format!(
+            r#"{{"jsonrpc":"2.0","result":{{"context":{{"slot":88}},"value":{{"data":["{}","base58"],"owner":"{}"}}}},"id":1}}"#,
+            pqtlsn_crypto::base64(payload),
+            base58(&owner)
+        );
+        assert_eq!(Endpoint::parse_owned_by(&wrong_enc, &owner), Err(MpcError::Malformed("validator RPC account data")));
+    }
+
+    /// F-07: `Book::endorsed` prunes entries whose `commit_by <= finalized` so long-lived seats do
+    /// not accumulate unbounded stale endorsements.
+    #[test]
+    fn book_endorsed_prunes_expired_entries() {
+        let sessions = Sessions::default();
+        let req_old = [0x01; 32];
+        let req_edge = [0x02; 32];
+        let req_live = [0x03; 32];
+        let req_new = [0x04; 32];
+        let o = |commit_by, lock_byte| Outstanding { at: (10, 0), commit_by, lock: [lock_byte; 32] };
+        sessions.reserve(req_old, o(200, 1), 100, false).unwrap();
+        sessions.reserve(req_edge, o(300, 2), 100, false).unwrap();
+        sessions.reserve(req_live, o(400, 3), 100, false).unwrap();
+        assert_eq!(sessions.0.lock().unwrap().endorsed.len(), 3);
+
+        // Reserving at finalized == 300 prunes commit_by <= 300 (req_old and req_edge) while
+        // preserving req_live (commit_by == 400).
+        sessions.reserve(req_new, o(500, 4), 300, false).unwrap();
+        {
+            let b = sessions.0.lock().unwrap();
+            assert!(!b.endorsed.contains_key(&req_old));
+            assert!(!b.endorsed.contains_key(&req_edge));
+            assert!(b.endorsed.contains_key(&req_live));
+            assert!(b.endorsed.contains_key(&req_new));
+            assert_eq!(b.endorsed.len(), 2);
+        }
+
+        // Checking `endorsed()` with finalized == 400 also prunes req_live (commit_by == 400).
+        assert_eq!(sessions.endorsed(&req_live, (10, 0), Some(400)), None);
+        assert_eq!(sessions.endorsed(&req_new, (10, 0), Some(400)), Some(500));
+        assert_eq!(sessions.0.lock().unwrap().endorsed.len(), 1);
     }
 
     /// The digest a seat computes of the request it checked is the one the program recomputes from

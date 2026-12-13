@@ -47,7 +47,12 @@
 //!   optional `genesis=<base58>` (default: what the endpoints agree on), `min_seat_fee=<DREGG base
 //!   units>` (default 0), `min_seat_fee_checked=<DREGG base units>` (the least for a request under
 //!   the response check; default 0: `min_seat_fee` applies), `min_seat_fee_per_kb=<DREGG base
-//!   units>` (added to either for each started KiB of a pool request's template; default 0),
+//!   units>` (added to either for each started KiB of a pool request's template; default 0), and
+//!   optional suite/batch overrides (`min_seat_fee_checked_aes128=`, `min_seat_fee_per_request=`,
+//!   `min_seat_fee_per_response_record=`, `min_seat_fee_per_response_record_aes128=`,
+//!   `min_seat_fee_per_response_kb=`, `min_seat_fee_per_response_kb_aes128=`; when `min_seat_fee`
+//!   or `min_seat_fee_checked` is non-zero, omitted batch/response terms scale proportionally from
+//!   `Floors::SEAT` across both suites, whereas a `0`-DREGG tab seat keeps all floors `0`),
 //!   `poll_ms=<n>` (default 500); the
 //!   seat waits for the commitment until its finalized slot passes the commit-by slot it signed,
 //!   and posts its release until the release window after that slot ends;
@@ -85,8 +90,9 @@ use pqtlsn_mpc::daemon::Deadlines;
 use pqtlsn_mpc::error::{MpcError, Result as MpcResult};
 use pqtlsn_mpc::identity::Identity;
 use pqtlsn_mpc::net::Link;
-use pqtlsn_mpc::remote::{serve_notary_link_under, NotaryConfig, NotaryLimits};
+use pqtlsn_mpc::remote::{serve_notary_link_admitted, NotaryConfig};
 use pqtlsn_mpc::session::Engine;
+use pqtlsn_sol_seat::browser::{browser_admission, browser_floors, browser_limits, BrowserFeeArgs};
 use pqtlsn_sol_seat::chain::{base58, base58_decode, ChainSeat, Cluster, Commitment, Releaser, RpcChain, Sessions};
 use pqtlsn_sol_seat::release_key::{jorts_key_from_seed, JortsSeat, Journal, Journaled};
 use pqtlsn_sol_wire::policy::SeatKind;
@@ -158,9 +164,7 @@ struct ChainArgs {
     genesis: Option<[u8; 32]>,
     /// The seat account's owner: needed to serve, not to recover an earlier tab's releases.
     owner: Option<[u8; 32]>,
-    min_seat_fee: u64,
-    min_seat_fee_checked: u64,
-    min_seat_fee_per_kb: u64,
+    fees: BrowserFeeArgs,
     poll: Duration,
     /// The host holds this seat's release journal in the page's storage (`journal=1`, which the
     /// worker adds once it opened it).
@@ -181,7 +185,8 @@ fn b58_32(what: &str, v: &str) -> Result<[u8; 32], String> {
 fn parse_args(text: &str) -> Result<Args, String> {
     let mut a = Args { servers: Vec::new(), engines: Vec::new(), transport: Transport::WebTransport, chain: None };
     let (mut rpc, mut program, mut genesis, mut owner) = (Vec::new(), None, None, None);
-    let (mut min_seat_fee, mut min_seat_fee_checked, mut min_seat_fee_per_kb, mut poll_ms, mut journal) = (0, 0, 0, 500, false);
+    let mut fees = BrowserFeeArgs::default();
+    let (mut poll_ms, mut journal) = (500, false);
     let num = |k: &str, v: &str| v.parse::<u64>().map_err(|_| format!("{k}= is not a number"));
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         match line.split_once('=') {
@@ -195,9 +200,21 @@ fn parse_args(text: &str) -> Result<Args, String> {
             Some(("program", v)) => program = Some(b58_32("program", v)?),
             Some(("genesis", v)) => genesis = Some(b58_32("genesis", v)?),
             Some(("owner", v)) => owner = Some(b58_32("owner", v)?),
-            Some(("min_seat_fee", v)) => min_seat_fee = num("min_seat_fee", v)?,
-            Some(("min_seat_fee_checked", v)) => min_seat_fee_checked = num("min_seat_fee_checked", v)?,
-            Some(("min_seat_fee_per_kb", v)) => min_seat_fee_per_kb = num("min_seat_fee_per_kb", v)?,
+            Some(("min_seat_fee", v)) => fees.min_seat_fee = num("min_seat_fee", v)?,
+            Some(("min_seat_fee_checked", v)) => fees.min_seat_fee_checked = num("min_seat_fee_checked", v)?,
+            Some(("min_seat_fee_checked_aes128", v)) => fees.min_seat_fee_checked_aes128 = Some(num("min_seat_fee_checked_aes128", v)?),
+            Some(("min_seat_fee_per_kb", v)) => fees.min_seat_fee_per_kb = num("min_seat_fee_per_kb", v)?,
+            Some(("min_seat_fee_per_request", v)) => fees.min_seat_fee_per_request = Some(num("min_seat_fee_per_request", v)?),
+            Some(("min_seat_fee_per_response_record", v)) => {
+                fees.min_seat_fee_per_response_record = Some(num("min_seat_fee_per_response_record", v)?)
+            }
+            Some(("min_seat_fee_per_response_record_aes128", v)) => {
+                fees.min_seat_fee_per_response_record_aes128 = Some(num("min_seat_fee_per_response_record_aes128", v)?)
+            }
+            Some(("min_seat_fee_per_response_kb", v)) => fees.min_seat_fee_per_response_kb = Some(num("min_seat_fee_per_response_kb", v)?),
+            Some(("min_seat_fee_per_response_kb_aes128", v)) => {
+                fees.min_seat_fee_per_response_kb_aes128 = Some(num("min_seat_fee_per_response_kb_aes128", v)?)
+            }
             Some(("poll_ms", v)) => poll_ms = num("poll_ms", v)?,
             Some(("journal", "1")) => journal = true,
             _ => return Err(format!("unknown argument {line:?}")),
@@ -212,9 +229,7 @@ fn parse_args(text: &str) -> Result<Args, String> {
             program: program.ok_or("a chain-ordered seat needs program=")?,
             genesis,
             owner,
-            min_seat_fee,
-            min_seat_fee_checked,
-            min_seat_fee_per_kb,
+            fees,
             poll: Duration::from_millis(poll_ms),
             journal,
         });
@@ -319,13 +334,10 @@ fn chain_seat(c: &ChainArgs, release_key: Arc<JortsSeat>, releaser: Arc<HostRele
         journal: Some(Arc::new(HostJournal { program: c.program, seat: address, kept: Mutex::new(Vec::new()) })),
         address,
         owner,
-        // The arguments name no floor for a batch's requests or the response's records and KiB
-        // beyond its allowance: like the other floors' defaults, none. Its checked floor is the
-        // same whatever suite the request declares.
-        fees: {
-            let t = pqtlsn_sol_wire::fees::SuiteFloors { checked: c.min_seat_fee_checked, per_response_record: 0, per_response_kb: 0 };
-            pqtlsn_sol_wire::fees::Floors { base: c.min_seat_fee, per_kb: c.min_seat_fee_per_kb, per_request: 0, by_suite: [t, t] }
-        },
+        // Free (0-DREGG) tab seats keep all floors at 0; priced tab seats scale per-request,
+        // per-response-record, and per-response-KiB terms proportionally from `Floors::SEAT`
+        // across both cipher suites so large batch/response `Open` jobs are never underpriced.
+        fees: browser_floors(&c.fees),
         release_key,
         prover_accounts: None,
         sessions: Sessions::default(),
@@ -449,13 +461,16 @@ fn serve(link: u32, args: &str) -> String {
         engines: args.engines.clone(),
         identity: identity.clone(),
         // A tab: reached over a carried link, which the notary's table judges the session by
-        // (`pqtlsn_wire::table::carried`); the rest is the default limits, with no switches to
-        // turn on. Its chain rule is a browser seat's (`pqtlsn_sol_wire::policy::seat_serves`).
-        limits: NotaryLimits { deferred, transport: args.transport, ..NotaryLimits::default() },
+        // (`pqtlsn_wire::table::carried`), with `wasm32`-safe request/response caps so oversized
+        // sessions are cleanly refused at hello instead of exhausting the worker's 32-bit linear
+        // memory. Its chain rule is a browser seat's (`pqtlsn_sol_wire::policy::seat_serves`).
+        limits: browser_limits(deferred, args.transport),
     };
     let started = Instant::now();
-    // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread.
-    let served = serve_notary_link_under(Box::new(HostLink(link)), &notary, Deadlines::default(), |p| {
+    // A prover that stops talking frees the tab at a deadline, as it frees a daemon's thread;
+    // `browser_admission` bounds peak session memory to 2 GiB inside the 4 GiB wasm32 worker.
+    let admission = browser_admission();
+    let served = serve_notary_link_admitted(Box::new(HostLink(link)), &notary, Deadlines::default(), &admission, |p| {
         pqtlsn_host::log_line(&format!(
             "{{\"event\":\"phase\",\"name\":\"{}\",\"wall_ms\":{:.1},\"sent_bytes\":{},\"messages\":{},\"rounds\":{},\"wait_ms\":{:.1}}}",
             p.name,

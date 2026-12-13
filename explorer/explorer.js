@@ -8,7 +8,7 @@ import { extractor } from "./extract.js";
 import { Rpc, programInstructions, slotWords } from "./rpc.js";
 import { history, wholeHistory, gather, openFromLedger, reopenedAttempts, templateFromLedger, unreleasedEvents, requestEvents } from "./history.js";
 import { findAll, chainOutcome, SUITES } from "./tls.js";
-import { CLUSTERS, PROGRAMS, chosenRpc, saveRpc, endpointWords, endpointLabel } from "./clusters.js";
+import { CLUSTERS, PROGRAMS, chosenRpc, saveRpc, firstEndpoint, endpointWords, endpointLabel } from "./clusters.js";
 import { codeWords, stateWords, releaseEnd, programErrorWords, TYPE_WORDS } from "./words.js";
 import { readSentry, readSentryAt, fromNs } from "./sentry.js";
 
@@ -59,17 +59,18 @@ function configure() {
   const known = !!CLUSTERS[sel.value];
   const chosen = known ? chosenRpc(sel.value, q) : { url: q.get("rpc") || "", from: q.get("rpc") ? "link" : "none" };
   ctx.endpoint = chosen;
+  const primaryUrl = firstEndpoint(chosen.url);
   $("rpc").value = chosen.url || "";
   $("rpc").placeholder = known && !CLUSTERS[sel.value].rpc ? "your endpoint's URL (kept in this browser only)" : "";
   $("rpc-from").textContent = known ? endpointWords(chosen, sel.value) : chosen.url ? "from this link" : "enter the cluster's endpoint";
   $("rpc-default").hidden = !(known && chosen.from === "saved");
   $("program").value = ctx.cluster.programs.sol || "";
   $("program").readOnly = named;
-  ctx.rpc = new Rpc(chosen.url, { onWait: (w) => setWait(w) });
+  ctx.rpc = new Rpc(primaryUrl, { onWait: (w) => setWait(w) });
   sel.onchange = () => { const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
   // Read: a named cluster's endpoint is saved in this browser (so the links this page makes never
   // carry it, nor the key a provider's URL holds); a custom cluster's stays in the address.
-  $("read").onclick = () => {
+  const apply = () => {
     const p = new URLSearchParams();
     p.set("cluster", sel.value);
     const v = $("rpc").value.trim();
@@ -79,6 +80,9 @@ function configure() {
     if (!named && $("program").value) p.set("program", $("program").value);
     location.search = p.toString();
   };
+  $("read").onclick = apply;
+  $("rpc").onkeydown = (e) => { if (e.key === "Enter") apply(); };
+  $("program").onkeydown = (e) => { if (e.key === "Enter") apply(); };
   $("rpc-default").onclick = () => { saveRpc(sel.value, ""); const p = new URLSearchParams(); p.set("cluster", sel.value); location.search = p.toString(); };
 }
 
@@ -177,8 +181,21 @@ async function route() {
   try {
     if (!P()) { out.append(h("p", { class: "warn" }, ctx.cluster.name === "mainnet" ? "Not on Solana mainnet yet: nothing to read." : "No program id for this cluster. Enter one above.")); show(); return; }
     if (!ctx.rpc.url) { out.append(h("p", { class: "warn" }, ctx.cluster.rpcNote || "No RPC endpoint: enter one above.")); show(); return; }
-    // Mainnet's program id is in clusters.js before its deploy: until its account exists, say so.
-    if (ctx.cluster.name === "mainnet" && !(await ctx.rpc.account(P()))) { out.append(h("p", { class: "warn" }, `Not on Solana mainnet yet: its program ${P()} has no account there. Nothing to read.`)); show(); return; }
+    // Mainnet's program id is in clusters.js before its deploy: check genesis first so a custom
+    // endpoint serving another cluster is flagged clearly, then check whether the program exists.
+    if (ctx.cluster.name === "mainnet") {
+      const g = await ctx.rpc.genesis();
+      if (ctx.cluster.genesis && g !== ctx.cluster.genesis) {
+        out.append(h("p", { class: "bad" }, `This endpoint serves genesis ${g}, not mainnet's ${ctx.cluster.genesis}.`));
+        show();
+        return;
+      }
+      if (!(await ctx.rpc.account(P()))) {
+        out.append(h("p", { class: "warn" }, `Not on Solana mainnet yet: its program ${P()} has no account there. Nothing to read.`));
+        show();
+        return;
+      }
+    }
     if (kind === "address" && arg) await viewAddress(arg);
     else if (kind === "request" && arg) await viewRequest(out, arg, show, alive);
     else if (kind === "seat" && arg) await viewSeat(out, arg, show, alive, more || null);
@@ -312,7 +329,12 @@ async function viewActivity(out, show, alive, before = null) {
   const L = ctx.L;
   const n = 10;
   status("reading the program's recent transactions");
-  const sigs = await ctx.rpc.signaturePage(P(), { limit: n, before });
+  let sigs;
+  try { sigs = await ctx.rpc.signaturePage(P(), { limit: n, before }); } catch (e) {
+    if (!e.refused && !e.limited) throw e;
+    out.append(h("h2", {}, "Recent transactions"), cannotList(e, "recent transactions of the program"));
+    return;
+  }
   out.append(h("h2", {}, `${before ? "Earlier" : "Recent"} transactions of the program (${sigs.length}, newest first)`),
     h("p", { class: "notice" }, "Decoded by layouts.json's instruction tags. A closed request's response still opens from its transactions."));
   const rows = sigs.map((s) => {

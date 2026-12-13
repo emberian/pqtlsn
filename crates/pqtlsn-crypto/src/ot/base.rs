@@ -110,7 +110,7 @@ impl BaseOtReceiver {
             let s0 = seed_from_message(&msg, 0, &self.sid, i);
             let s1 = seed_from_message(&msg, 1, &self.sid, i);
             msg.zeroize();
-            out.push(if b { s1 } else { s0 });
+            out.push(s0 ^ ((s0 ^ s1) & crate::ct::mask128(b)));
         }
         Ok(out)
     }

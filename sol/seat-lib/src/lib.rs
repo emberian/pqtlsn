@@ -14,6 +14,7 @@
 //!   client that waits on accounts, with its poll kept as the fallback.
 #![forbid(unsafe_code)]
 
+pub mod browser;
 pub mod chain;
 pub mod commit;
 pub mod jorts;

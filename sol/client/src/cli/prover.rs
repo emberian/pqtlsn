@@ -385,11 +385,15 @@ fn warm_pool(ctx: &Ctx, w: &profile::ProverWarm, seats: &HashMap<Address, (Strin
 }
 
 /// A request this prover tried: at which of its attempts ([`rq::ATTEMPT`]), its own failures,
-/// when it may try again, when it last did, the request's deadline (after which it is forgotten),
-/// and the slot a seat said it serves the request again from, if one refused it so.
+/// consecutive transient contention/capacity refusals, when it may try again, when it last did,
+/// the request's deadline (after which it is forgotten), and the slot a seat said it serves the
+/// request again from, if one refused it so.
 struct Tried {
     attempt: u32,
     failures: u32,
+    /// Consecutive transient seat contention/capacity refusals on this attempt (drives capped
+    /// exponential backoff without burning [`MAX_ATTEMPTS`]).
+    busy: u32,
     next: Instant,
     last: Instant,
     deadline: u64,
@@ -399,22 +403,92 @@ struct Tried {
     back_at: Option<u64>,
 }
 
+/// Whether a failed attempt's error reports transient seat contention or capacity (`request busy`
+/// or `busy`): retried with bounded exponential backoff until the request's deadline instead of
+/// burning [`MAX_ATTEMPTS`].
+fn is_busy_refusal(err: &str) -> bool {
+    err.contains(pqtlsn_sol_seat::chain::REQUEST_BUSY_WHY)
+        || err.contains(pqtlsn_mpc::daemon::BUSY_WHY)
+        || err.contains(pqtlsn_sol_seat::chain::REQUEST_BUSY)
+}
+
+/// Backoff after `tries` consecutive transient busy/contention refusals: [`BUSY_RETRY`] doubling
+/// up to [`BUSY_RETRY_MAX`].
+fn busy_backoff(tries: u32) -> Duration {
+    let shift = tries.saturating_sub(1).min(4);
+    BUSY_RETRY.saturating_mul(1u32 << shift).min(BUSY_RETRY_MAX)
+}
+
 impl Tried {
+    /// Prepare for trying `attempt` of a request with `deadline` at `now`.
+    fn begin(&mut self, attempt: u32, deadline: u64, now: Instant) {
+        if self.attempt != attempt {
+            self.attempt = attempt;
+            self.failures = 0;
+            self.busy = 0;
+        }
+        self.deadline = deadline;
+        self.last = now;
+        self.next = now + RETRY;
+        self.back_at = None;
+    }
+
+    /// Record the outcome of an attempt at `now`:
+    /// - answered or lost: not tried again on this attempt (`u32::MAX`);
+    /// - told by a seat when to come back (`back_at`): retry from that slot, not a failure;
+    /// - transient seat contention/capacity refusal (`request busy` / `busy`): exponential backoff
+    ///   bounded by the request's deadline, without counting toward [`MAX_ATTEMPTS`];
+    /// - any other failure: retry after [`RETRY`], at most [`MAX_ATTEMPTS`] times.
+    fn finish<T>(&mut self, result: &Res<T>, now: Instant) {
+        self.last = now;
+        match (result, self.back_at) {
+            (_, Some(_)) => {
+                self.busy = 0;
+            }
+            (Ok(_), None) => {
+                self.failures = u32::MAX;
+                self.busy = 0;
+            }
+            (Err(why), None) if is_busy_refusal(why) => {
+                self.busy = self.busy.saturating_add(1);
+                self.next = now + busy_backoff(self.busy);
+            }
+            (Err(_), None) => {
+                self.failures = self.failures.saturating_add(1);
+                self.busy = 0;
+                self.next = now + RETRY;
+            }
+        }
+    }
+
     /// Whether to try the request again at its attempt `attempt`, the cluster at `slot`: a later
     /// attempt than the one tried (the request was reopened) is new work; a request a seat said to
     /// come back to at a slot waits for that slot instead of [`RETRY`].
     fn again(&self, attempt: u32, slot: u64) -> bool {
-        attempt != self.attempt
-            || match self.back_at {
-                Some(at) => self.failures < MAX_ATTEMPTS && slot >= at,
-                None => self.failures < MAX_ATTEMPTS && Instant::now() >= self.next,
-            }
+        self.again_at(attempt, slot, Instant::now())
+    }
+
+    fn again_at(&self, attempt: u32, slot: u64, now: Instant) -> bool {
+        if attempt != self.attempt {
+            return true;
+        }
+        if self.deadline != 0 && slot >= self.deadline {
+            return false;
+        }
+        match self.back_at {
+            Some(at) => self.failures < MAX_ATTEMPTS && slot >= at,
+            None => self.failures < MAX_ATTEMPTS && now >= self.next,
+        }
     }
 }
 
 /// A request it failed on is tried again after this long, at most [`MAX_ATTEMPTS`] times, and
 /// forgotten [`FORGET`] after the last try or at its deadline.
 const RETRY: Duration = Duration::from_secs(60);
+/// First backoff after a transient seat contention/capacity refusal (`request busy` / `busy`).
+const BUSY_RETRY: Duration = Duration::from_secs(15);
+/// Ceiling on exponential backoff for transient seat contention/capacity refusals.
+const BUSY_RETRY_MAX: Duration = Duration::from_secs(240);
 /// The most requests one round tries to answer: one it fails on gives way to the next best, so a
 /// request nobody can serve (its seat gone) does not cost the round its work, and the chores owed
 /// wait for at most this many failed attempts before the next round.
@@ -936,30 +1010,13 @@ impl Keeper for Prover<'_> {
                 // Until it is answered or lost, a failure here gives way to the round's next choice.
                 self.answer_failed = true;
                 let deadline = self.ctx.chain.account(&request)?.map_or(0, |a| u64_at(&a.data, rq::DEADLINE_SLOT));
-                let t = self.tried.entry(request).or_insert(Tried {
-                    attempt,
-                    failures: 0,
-                    next: Instant::now(),
-                    last: Instant::now(),
-                    deadline,
-                    back_at: None,
-                });
-                if t.attempt != attempt {
-                    (t.attempt, t.failures) = (attempt, 0);
-                }
-                (t.last, t.next, t.back_at) = (Instant::now(), Instant::now() + RETRY, None);
+                let now = Instant::now();
+                let t = self.tried.entry(request).or_insert(Tried { attempt, failures: 0, busy: 0, next: now, last: now, deadline, back_at: None });
+                t.begin(attempt, deadline, now);
                 let r = self.answer_one(&request, &url, &template, fee, seats, out);
                 self.answer_failed = r.is_err();
                 if let Some(t) = self.tried.get_mut(&request) {
-                    // Answered or lost: the attempt is committed, not tried again (a reopened
-                    // request is a later attempt). Told by a seat when to come back: again from
-                    // that slot, not counted as a failure. Failed: again after RETRY, a bounded
-                    // number of times, while it stays open.
-                    t.failures = match (&r, t.back_at) {
-                        (_, Some(_)) => t.failures,
-                        (Ok(_), None) => u32::MAX,
-                        (Err(_), None) => t.failures.saturating_add(1),
-                    };
+                    t.finish(&r, Instant::now());
                 }
                 r
             }
@@ -1312,7 +1369,7 @@ mod tests {
     #[test]
     fn a_failed_request_is_tried_again_a_bounded_number_of_times() {
         let now = Instant::now();
-        let t = |failures: u32, next: Instant| Tried { attempt: 0, failures, next, last: now, deadline: 0, back_at: None };
+        let t = |failures: u32, next: Instant| Tried { attempt: 0, failures, busy: 0, next, last: now, deadline: 0, back_at: None };
         assert!(t(0, now).again(0, 0) && t(2, now).again(0, 0));
         assert!(!t(3, now).again(0, 0), "bounded");
         assert!(!t(0, now + RETRY).again(0, 0), "not before RETRY");
@@ -1322,5 +1379,48 @@ mod tests {
         let told = Tried { back_at: Some(500), ..t(1, now + RETRY) };
         assert!(!told.again(0, 499) && told.again(0, 500), "from the slot the seat named");
         assert!(Tried { back_at: Some(500), ..t(0, now) }.again(1, 0), "reopened: at once");
+    }
+
+    /// F-02: consecutive `"request busy"` / `"busy"` contention refusals apply capped exponential
+    /// backoff bounded by the request's deadline and never burn `MAX_ATTEMPTS` to permanently
+    /// abandon an unexpired open request.
+    #[test]
+    fn transient_busy_refusals_back_off_without_permanent_abandonment() {
+        let deadline = 5_000;
+        let mut clock = Instant::now();
+        let mut t = Tried { attempt: 0, failures: 0, busy: 0, next: clock, last: clock, deadline, back_at: None };
+        let req_busy = format!("request X: no session committed it: seat S: refused: {}", pqtlsn_sol_seat::chain::REQUEST_BUSY_WHY);
+        let seat_busy = format!("request X: no session committed it: seat S: refused: {}", pqtlsn_mpc::daemon::BUSY_WHY);
+        let literal_busy = "seat S: request busy".to_string();
+
+        // Four consecutive busy polls (and a fifth hitting the cap) never increment `failures`
+        // and stay retryable before the request's deadline.
+        let expected_waits =
+            [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(240)];
+        let errors = [&req_busy, &req_busy, &seat_busy, &req_busy, &literal_busy];
+        for (i, (err, wait)) in errors.iter().zip(expected_waits).enumerate() {
+            assert!(t.again_at(0, 100 + i as u64 * 10, clock), "poll {}: retryable before deadline", i + 1);
+            t.begin(0, deadline, clock);
+            t.finish::<()>(&Err((*err).clone()), clock);
+            assert_eq!(t.failures, 0, "poll {}: busy refusal must not burn MAX_ATTEMPTS", i + 1);
+            assert_eq!(t.busy, (i + 1) as u32);
+            assert!(!t.again_at(0, 100 + i as u64 * 10, clock + wait - Duration::from_secs(1)), "poll {}: backs off for {wait:?}", i + 1);
+            clock += wait;
+            assert!(t.again_at(0, 100 + i as u64 * 10, clock), "poll {}: retryable once backoff elapsed", i + 1);
+        }
+
+        // Bounded by the request's deadline: once `slot >= deadline`, retries stop.
+        assert!(!t.again_at(0, deadline, clock), "stops at deadline");
+
+        // Genuine non-busy failures still count toward MAX_ATTEMPTS = 3 and stop afterwards.
+        for f in 1..=MAX_ATTEMPTS {
+            t.begin(0, deadline, clock);
+            t.finish::<()>(&Err("request X: no session committed it: seat S: connection refused".into()), clock);
+            assert_eq!(t.failures, f);
+            assert_eq!(t.busy, 0);
+            clock += RETRY;
+        }
+        assert!(!t.again_at(0, 400, clock), "non-busy failures still stop after MAX_ATTEMPTS");
+        assert!(t.again_at(1, 400, clock), "reopened attempt starts fresh");
     }
 }

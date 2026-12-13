@@ -3,7 +3,7 @@
 // for every read, the generated layouts (checked against the page's manifest), and what a
 // transaction signed on it may name (sent by ../solana.js, the seat page's too).
 
-import { CLUSTERS, chosenRpc, saveRpc, endpointWords } from "../explorer/clusters.js";
+import { CLUSTERS, chosenRpc, saveRpc, firstEndpoint, endpointWords } from "../explorer/clusters.js";
 import { Rpc } from "../explorer/rpc.js";
 import { b58encode, b64decode, hex, isAddress } from "../explorer/codec.js";
 import { sha256 } from "../explorer/crypto.js";
@@ -118,7 +118,7 @@ export function clusterFromQuery(q, onWait = () => {}) {
     const name = asked || "devnet";
     const c = CLUSTERS[name];
     const endpoint = chosenRpc(name, q);
-    const url = endpoint.url;
+    const url = firstEndpoint(endpoint.url);
     return Object.freeze({ name, custom: false, ...c, programs: Object.freeze({ ...c.programs }), services: Object.freeze({ ...SERVICES[name] }), url, endpoint, mint: c.mint,
       rpc: url ? new Rpc(url, { onWait }) : null, ignored });
   }

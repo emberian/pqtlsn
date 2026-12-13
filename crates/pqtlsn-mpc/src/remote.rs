@@ -1476,6 +1476,20 @@ pub fn serve_notary_link_under(
     serve_notary_on(LinkStream::new(link), notary, Some(deadlines), None, hook)
 }
 
+/// [`serve_notary_link_under`] with `admission` enforcing the seat's memory ceiling at hello
+/// (`crate::daemon::beyond_budget`) before any OT or preprocessing is allocated — used by the
+/// 32-bit `wasm32` browser tab worker so a rogue oversized session is refused cleanly instead of
+/// trapping the worker's linear memory.
+pub fn serve_notary_link_admitted(
+    link: Box<dyn Link>,
+    notary: &NotaryConfig,
+    deadlines: crate::daemon::Deadlines,
+    admission: &Arc<crate::daemon::Admission>,
+    hook: impl FnMut(&Phase),
+) -> Result<NotaryReport> {
+    serve_notary_on(LinkStream::new(link), notary, Some(deadlines), Some(admission), hook)
+}
+
 fn serve_notary_on(
     stream: impl Conn,
     notary: &NotaryConfig,

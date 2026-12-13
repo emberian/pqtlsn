@@ -9,7 +9,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Rpc, Budget, PUBLIC_LIMITS, isPublicEndpoint, isRefusal, jittered } from "../rpc.js";
-import { CLUSTERS, chosenRpc, saveRpc, savedRpc, endpointLabel, endpointWords, rpcKey } from "../clusters.js";
+import { CLUSTERS, chosenRpc, saveRpc, savedRpc, firstEndpoint, endpointLabel, endpointWords, rpcKey } from "../clusters.js";
 import { programAddress, requestAddress, b58encode, b58decode, utf8, le, unhex } from "../codec.js";
 
 const json = (status, body, headers = {}) => ({ status, ok: status >= 200 && status < 300, headers: { get: (k) => headers[k.toLowerCase()] ?? null }, json: async () => body });
@@ -110,6 +110,8 @@ test("the endpoint: a link's for that visit, else the one this browser saved, el
   assert.equal(s.m.has(rpcKey("devnet")), false, "the default is not saved as a choice");
   saveRpc("devnet", "https://a.example, https://b.example", s);
   assert.equal(chosenRpc("devnet", none, s).url, "https://a.example, https://b.example", "the seat page's several endpoints");
+  assert.equal(firstEndpoint(chosenRpc("devnet", none, s).url), "https://a.example", "single-endpoint pages take the first URL cleanly");
+  assert.equal(firstEndpoint("  "), "");
 });
 
 test("derived addresses are the Rust client's: a lockfile flag's (sol/apps/test/fixtures.json), a request's", () => {

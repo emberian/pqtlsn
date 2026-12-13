@@ -46,7 +46,7 @@ jobs:
       - name: the notary's crates reach nothing of sol-pqtlsn, and its binary names none of it (ci/separation.sh)
         run: |
           cargo build --locked --release -p pqtlsn-cli
-          ci/separation.sh -p pqtlsn-wire -p pqtlsn-crypto -p pqtlsn-tls -p pqtlsn-mpc -p pqtlsn-transport -p pqtlsn-host -p pqtlsn-test-support -p pqtlsn-cli target/release/pqtlsn
+          ci/separation.sh -p pqtlsn-wire -p pqtlsn-crypto -p pqtlsn-tls -p pqtlsn-mpc -p pqtlsn-transport -p pqtlsn-host -p pqtlsn-private-file -p pqtlsn-test-support -p pqtlsn-cli target/release/pqtlsn
       - name: docs/COMBINATIONS.md is what the notary's table prints
         run: cargo run --locked -q -p pqtlsn-wire --example table | diff -u docs/COMBINATIONS.md -
       # The fast tests, by name. Not run here: pqtlsn-mpc's end-to-end binaries (two_party, quorum,

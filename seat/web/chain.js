@@ -234,8 +234,8 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
     el("label", {}, customAck, " I typed this program id. It is not the project's, and I trust its deployer with what my key signs."));
   box.append(customP);
   const regIn = field("Prover's registration", "registration", direct, "a secret", "hex, or #direct=…&wss=…&relay=…");
-  const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0");
-  const feeCheckedIn = field("Least seat fee with a response check", "min-fee-checked", q.get("min_seat_fee_checked") || "0", "the greater of the two applies");
+  const feeIn = field("Least seat fee (DREGG base units)", "min-fee", q.get("min_seat_fee") || "0", "0: free; non-zero also scales batch & response floors from Floors::SEAT");
+  const feeCheckedIn = field("Least seat fee with a response check", "min-fee-checked", q.get("min_seat_fee_checked") || "0", "the greater of the two applies; AES-128-GCM scales proportionally");
   const feePerKbIn = field("Seat fee per template kilobyte", "min-fee-per-kb", q.get("min_seat_fee_per_kb") || "0", "added to the least fee, per started kilobyte");
   const expiryIn = field("Seat key lifetime (slots)", "expiry", q.get("expiry_slots") || "576000", "at least a day: 576,000 slots at 150 ms");
   const signerSel = el("select", { id: "signer" });
@@ -507,6 +507,14 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       await sol.confirmSigning({ txs: [], custom: !isNamed(), words: `Signs: a Release (and Open) for each request this seat serves, as it comes, to ${b58encode(program())} (${isNamed() ? `sol-pqtlsn, ${clusterSel.value}'s, built into this page` : "typed by you, not the project's"}). Each pays you any seat fee.` },
         { title: "Your wallet will sign as requests come", most: `5,000 lamports per signature and a priority fee of at most ${(RELEASE_PRIORITY_FEE * sol.CU_MAX / 1e6).toLocaleString("en")} lamports, each time` });
     }
+    const extraFeeKeys = [
+      "min_seat_fee_checked_aes128",
+      "min_seat_fee_per_request",
+      "min_seat_fee_per_response_record",
+      "min_seat_fee_per_response_record_aes128",
+      "min_seat_fee_per_response_kb",
+      "min_seat_fee_per_response_kb_aes128",
+    ];
     const args = [
       ...endpoints().map((e) => `rpc=${e}`),
       `program=${b58encode(program())}`,
@@ -515,6 +523,7 @@ export async function start({ makeSeat, recoverJournals, showEvent, status, fini
       `min_seat_fee=${Number(feeIn.value) || 0}`,
       `min_seat_fee_checked=${Number(feeCheckedIn.value) || 0}`,
       `min_seat_fee_per_kb=${Number(feePerKbIn.value) || 0}`,
+      ...extraFeeKeys.filter((k) => q.has(k)).map((k) => `${k}=${Number(q.get(k)) || 0}`),
       ...q.getAll("engine").map((e) => `engine=${e}`),
       ...q.getAll("server").map((s) => `server=${s}`),
     ].join("\n");

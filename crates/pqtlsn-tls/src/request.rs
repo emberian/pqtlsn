@@ -277,7 +277,9 @@ fn check_one(template: &[u8], private: &[Range<usize>], host: &str, last: bool) 
                 }
             }
             "content-length" => {
-                let v = value.ok().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.len() <= 9);
+                let v = value
+                    .ok()
+                    .filter(|&v| !v.is_empty() && v.len() <= 9 && (v == "0" || (!v.starts_with('0') && v.bytes().all(|b| b.is_ascii_digit()))));
                 let n = v.and_then(|v| v.parse().ok()).ok_or_else(|| crate::Error::Http("Content-Length is not a number".into()))?;
                 if content_length.replace(n).is_some() {
                     return http("more than one Content-Length");
@@ -512,6 +514,13 @@ mod tests {
         refuse(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabcd");
         refuse(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
         refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd");
+        // Canonical decimal Content-Length: "0" is accepted, leading zeros and signs are refused.
+        assert!(ok(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", &[]));
+        assert!(ok(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", &[]));
+        refuse(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 007\r\nConnection: close\r\n\r\n1234567");
+        refuse(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: +7\r\nConnection: close\r\n\r\n1234567");
+        refuse(b"POST /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 00\r\nConnection: close\r\n\r\n");
+        refuse(b"GET /x HTTP/1.1\r\nHost: notary.test\r\nContent-Length: 00\r\nConnection: close\r\n\r\n");
         // No public end of the header section.
         let h = range(GET, b"\r\n\r\n");
         assert!(!ok(GET, &[h]));

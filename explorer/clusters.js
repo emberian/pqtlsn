@@ -84,6 +84,13 @@ export function isEndpointList(text) {
   return parts.length > 0 && parts.every((u) => { try { const x = new URL(u); return (x.protocol === "https:" || x.protocol === "http:") && !!x.host; } catch { return false; } });
 }
 
+/** The first http(s) endpoint URL in `text` (a single URL, or the first of a comma-separated list
+ *  saved on the seat page), or `""` when empty. Single-endpoint pages (explorer, escrow, watchtower)
+ *  pass this to `Rpc` and `fetch` so a multi-endpoint seat list never breaks them. */
+export function firstEndpoint(text) {
+  return String(text ?? "").split(",").map((x) => x.trim()).find(Boolean) || "";
+}
+
 /** The endpoint saved in this browser for cluster `name`, or null. */
 export function savedRpc(name, storage = local()) {
   try { const v = storage?.getItem(rpcKey(name)); return v && isEndpointList(v) ? v : null; } catch { return null; }
