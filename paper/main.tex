@@ -1,0 +1,906 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{framed}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=teal!60!black,urlcolor=blue!55!black,
+  pdftitle={Post-Quantum TLS 1.3 Notarization},
+  pdfauthor={Ember Arlynx},
+  pdfsubject={pqtlsn v0.1.0; DOI 10.5281/zenodo.25151450; CC-BY-4.0}]{hyperref}
+
+% Shaded left-bar environment for .olean-extracted Lean 4 theorem statements
+\definecolor{leanbg}{RGB}{247,249,252}
+\definecolor{leanbar}{RGB}{42,95,158}
+\newenvironment{leanbox}{%
+  \setlength{\FrameSep}{4pt}%
+  \def\FrameCommand{{\color{leanbar}\vrule width 2.2pt}\colorbox{leanbg}}%
+  \MakeFramed{\advance\hsize-\width\FrameRestore}%
+  \noindent\scriptsize\ttfamily\raggedright
+}{%
+  \endMakeFramed
+}
+
+\emergencystretch=3em
+\hbadness=10000
+
+\newcommand{\F}{\mathbb{F}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\N}{\mathbb{N}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\HMAC}{\mathrm{HMAC}}
+\newcommand{\HKDF}{\mathrm{HKDF}}
+\newcommand{\SATS}{\mathsf{SATS}_0}
+\newcommand{\CATS}{\mathsf{CATS}_0}
+\newcommand{\CHTS}{\mathsf{CHTS}}
+\newcommand{\SHTS}{\mathsf{SHTS}}
+\newcommand{\dHS}{\mathsf{dHS}}
+\newcommand{\MS}{\mathsf{MS}}
+\newcommand{\Adv}{\mathrm{Adv}}
+
+% Auto-generated from compiled Lean 4 .olean files (zero hand-copied theorems)
+\input{generated_theorems.tex}
+\input{generated_games_theorems.tex}
+% Auto-generated from real pqtlsn artifacts and release benchmarks at cf19f54
+\input{generated_tables.tex}
+
+\title{\bfseries Post-Quantum TLS~1.3 Notarization}
+
+\author{Ember Arlynx\\
+\texttt{ember@lunar.town} \quad $\cdot$ \quad \url{https://ember.software}}
+
+\date{December 13, 2026 \quad$\cdot$\quad \texttt{pqtlsn} \texttt{v0.1.0} (\texttt{\PaperCommit})
+\quad$\cdot$\quad DOI: \href{https://doi.org/10.5281/zenodo.25151450}{\texttt{10.5281/zenodo.25151450}}\\[3pt]
+{\small Code: \url{https://github.com/emberian/pqtlsn} (MIT OR Apache-2.0)
+\quad$\cdot$\quad Paper: CC-BY-4.0}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+TLS~1.3 clients share symmetric record keys with servers and can forge transcripts offline.
+TLS notaries prevent forgery via multi-party computation (MPC), yet prior systems assume
+elliptic-curve Diffie--Hellman whereas deployed servers negotiate \texttt{X25519MLKEM768} and
+\texttt{MLKEM1024}. We present \texttt{pqtlsn}, a post-quantum TLS~1.3 notary in Rust and Lean~4:
+(1)~one-shot key consumption plus transcript binding drops Fujisaki--Okamoto re-encryption inside
+MPC (saving \FoKeccakSevenSixEight{}--\FoKeccakOneZeroTwoFour{} Keccak-$f[1600]$ ANDs), with
+mechanized IND-1CCA bounds to the master secret; (2)~local rounding $\Z/3329\Z\to\Z/2^k\Z$ decodes
+2-party ML-KEM shares in $1{,}280$~ANDs ($k=6$; $1{,}536$ at $k=7$) with worst-case failure
+$\le 2^{-75}$ / $2^{-94}$; (3)~three PQ MPC engines share zero-AND $(t,N)$ $\F_{2^8}$ release,
+repaired resumption, and optional Intel~TDX attestation; and (4)~\texttt{ConciseSats0Gram}
+evaluates sparse RAM queries over committed \texttt{ChaCha20} ciphertexts with $0\text{\,B}$
+initial expansion ($\GramZcRatio\times$ wire growth across $16\times$ memory). All 49~Lean
+theorems come straight from \texttt{.olean} binaries; live notarizations finish in
+$1.62$--$3.17\text{\,s}$.
+\end{abstract}
+
+% ===========================================================================
+\section{The Notarization Obligation}
+\label{sec:intro}
+
+An unmodified TLS~1.3 server $S$ (RFC~8446) authenticates application records under a symmetric
+traffic secret $\SATS$. Any party holding $\SATS$ during the session can synthesize valid tags for
+arbitrary payloads; hence a transcript alone carries no third-party provenance. A \emph{TLS
+notary}~\cite{TLSNotary2014,ZhangEtAl2020DECO} splits the client across a prover $P$ and a notary
+--- or a $(t, N)$ quorum of seats $N_1,\dots,N_N$ ($N\le 4$) --- so that $S$ sees one standard
+client while the participants enforce two invariants:
+\begin{enumerate}[leftmargin=2.2em,label=\textbf{(I\arabic*)},itemsep=2pt]
+  \item \textbf{Credential secrecy:} $P$'s private request bytes (cookies, bearer tokens) never
+        leave $P$'s MPC input share.
+  \item \textbf{Withholding until commitment:} No coalition of $P$ and fewer than $t$ seats
+        learns $\SATS$ until $P$ commits to the encrypted response $C_{\mathrm{tls}}$ and the
+        seats verify $S$'s WebPKI chain, \texttt{CertificateVerify}, and \texttt{Finished} MAC.
+\end{enumerate}
+
+Supporting post-quantum TLS~1.3 (\texttt{X25519MLKEM768}~\cite{RFC10024} and pure
+\texttt{MLKEM1024}~\cite{FIPS203}) and private post-commitment queries under \textbf{(I1)}--\textbf{(I2)}
+poses four concrete circuit problems, solved in Sections~\ref{sec:fo}--\ref{sec:gram}:
+(1)~eliminating ML-KEM's Fujisaki--Okamoto (FO) re-encryption inside MPC without losing active
+handshake security (\S\ref{sec:fo}); (2)~decoding secret-shared $\Z/3329\Z$ lattice coefficients in
+Boolean circuits without $\bmod\,3329$ reduction gates (\S\ref{sec:rounding}); (3)~executing the
+RFC~8446 key schedule, request framing, $(t,N)$ deferred $\SATS$ release, and optional hardware
+attestation over post-quantum oblivious transfer (\S\ref{sec:mpc}); and (4)~evaluating sublinear
+adaptive RAM predicates over committed responses without $128\times$ wire-label table expansion
+(\S\ref{sec:gram}). Table~\ref{tab:modes} summarizes the five execution modes of \texttt{pqtlsn}
+(commit \texttt{\PaperCommit}).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{} >{\raggedright\arraybackslash}p{2.65cm} >{\raggedright\arraybackslash}p{2.55cm} c c >{\raggedright\arraybackslash}p{4.05cm}@{}}
+\toprule
+\textbf{Mode / Engine} & \textbf{MPC Core} & \textbf{Parties} & \textbf{Peek-Res.?} & \textbf{Key Exchange \& Trust Trade-off} \\
+\midrule
+\texttt{Authenticated} (2PC) & KRRW18 half-gates + Ferret COT & $P + 1$ seat & Yes & Shared ML-KEM (+X25519); no early response peek; $95\text{--}98\text{\,MB}$ offline, $29\text{\,MB}$ online. \\
+\addlinespace[3pt]
+\texttt{Authenticated} $(t,N)$ & YWZ20 partial HG + Ferret COT & $P + N$ seats ($N\le 4$) & Yes & Every seat computes; Shamir $(t,N)$ $\SATS$ release (0~ANDs); Gao RS fault tolerance. \\
+\addlinespace[3pt]
+\texttt{Asymmetric} (GTP) & Three-halves GC + QuickSilver ZK & $P + 1$ seat & \textbf{No} & Shared ML-KEM (+X25519); $5.96\text{\,MB}$ offline, $21.7\text{\,MB}$ online; cheating $P$ can peek \& abort (no receipt). \\
+\addlinespace[3pt]
+\texttt{Resumption} (repaired TtH) & GTP + attested inner SHA-256 ZK & $P + 1$ seat (off-path) & \textbf{No} & Notary holds PSK + full-FO ML-KEM; $10.2\text{\,MB}$ online; requires same-region ticket resumption; no ECH. \\
+\addlinespace[3pt]
+\texttt{ConciseSats0Gram} (post-commit) & KRRW18 GGM-DPF + PRF + 1-RTT \texttt{triGRAM} & $P + 1$ seat & N/A (RAM) & $0\text{\,B}$ initial table on committed \texttt{ChaCha20} $\SATS$ ciphertext; sublinear $O(Q\log N\cdot\lambda)$ communication. \\
+\bottomrule
+\end{tabular}
+\caption{Execution modes of \texttt{pqtlsn}. Every signed receipt (\texttt{pqtlsn-receipt/5}) commits to its engine, quorum shape, and key-exchange group.}
+\label{tab:modes}
+\end{table}
+
+\paragraph{Single-Source Circuits and Kernel Theorem Extraction.}
+Every symmetric primitive and key-schedule stage evaluated in \texttt{pqtlsn-mpc} is defined once
+in zero-dependency Lean~4 (\texttt{lean/PqTlsn/Circuit/}) as an $\F_2$ XOR-AND circuit
+$w(\mathrm{out}) = A(w)\cdot B(w) + C(w)$, pinned by SHA-256 digest, and checked byte-for-byte by
+\texttt{./lean/circuits.sh check}. No theorem statement in this paper is copied by hand:
+\texttt{lean/ExtractPaperTex.lean} (39~theorems in \texttt{PqTlsn}) and
+\texttt{lean-games/ExtractGamesTex.lean} (10~theorems in \texttt{PqTlsnGames}) inspect the
+compiled \texttt{.olean} kernel environments, derive each defining module via
+\texttt{env.getModuleIdxFor?}, check \texttt{Lean.collectAxioms} against
+$\{\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}\}$, and emit the boxes below;
+Tables~\ref{tab:decode}--\ref{tab:live-bench} are generated by \texttt{paper/generate\_tables.py}
+from circuit artifacts and benchmark logs (prose summaries quote the same runs). Class tags
+(\texttt{[Mechanized]} vs.\ \texttt{[Mechanized-Def]}) are labelled by hand.
+
+% ===========================================================================
+\section{Ephemeral Fujisaki--Okamoto Elimination}
+\label{sec:fo}
+
+\paragraph{Gate Cost of In-Circuit FO Re-Encryption.}
+Given additive secret shares $s = \sum_i s_i$ of an ML-KEM key, FIPS~203~\cite{FIPS203}
+Algorithm~18 computes $w_i = [v] - \mathrm{NTT}^{-1}(\hat{s}_i^\top \circ \mathrm{NTT}(u))$
+locally, decodes $m'\in\{0,1\}^{256}$, and evaluates $(K', r') = G(m'\|\,H(\mathrm{ek}))$ in one
+Keccak-$f[1600]$ call (\KeccakAnds{}~ANDs in \texttt{keccak\_f1600.xorand}). Multi-query IND-CCA2
+security then re-encrypts $c' = \mathrm{K\text{-}PKE.Encrypt}(\mathrm{ek}, m'; r')$, tests $c' = c$,
+and falls back to $J(z\|c) = \mathrm{SHAKE256}(z\|c)$:
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{ML-KEM-768 ($k=3, |c|=1{,}088\text{\,B}$):} $2k+1 = 7$ calls to
+        $\mathrm{PRF}_\eta(r', N)$ ($7\times\KeccakAnds{} = \FoPrfSevenSixEight{}$~ANDs) plus
+        $\lceil 1121/136\rceil = 9$ permutations for $J(z\|c)$ ($345{,}600$~ANDs) $= 16\times\KeccakAnds{}
+        = \mathbf{\FoKeccakSevenSixEight{}\text{\textbf{ ANDs}}}$ in Keccak-$f[1600]$ alone, before
+        $7\times 256$ centered-binomial samples, NTT/INTT, matrix products,
+        $\mathrm{Compress}_{d_u,d_v}$, $8{,}704$-bit equality, and $256$-bit select.
+  \item \textbf{ML-KEM-1024 ($k=4, |c|=1{,}568\text{\,B}$):} $9$ PRF permutations
+        (\FoPrfOneZeroTwoFour{}~ANDs) plus $\lceil 1601/136\rceil = 12$ fallback permutations
+        ($460{,}800$~ANDs) $= 21\times\KeccakAnds{} = \mathbf{\FoKeccakOneZeroTwoFour{}\text{\textbf{ ANDs}}}$
+        before lattice and compression gates.
+\end{itemize}
+Keeping full FO inside MPC for reusable keys (\cite{TaLiuChauWang2026}, ePrint~2026/2220, Scheme~A)
+costs $217$ online rounds (ML-KEM-768) and $289$ rounds (ML-KEM-1024) even in the semi-honest model
+with trusted preprocessing.
+
+\paragraph{The Two Invariants Enabling FO Elimination.}
+A TLS~1.3 client key share is never reused. Following~\cite{HDV2022,JMZ2023,ZJZ2024,ChenEtAl2026},
+omitting FO re-encryption preserves handshake key secrecy under \emph{single-query} IND-1CCA if and
+only if two protocol invariants hold simultaneously:
+\begin{enumerate}[leftmargin=1.8em,itemsep=1.5pt]
+  \item \textbf{At-most-one decapsulation (\texttt{OneShotKeyShare.lean}).} Each party's
+        \texttt{EphemeralKeyShare} is consumed by move and zeroized on its first decapsulation
+        attempt, whether or not later checks succeed:
+        \LeanThmOneShot
+        \noindent\emph{Boundary:} \texttt{at\_most\_one\_answer} proves the state-machine bound;
+        Rust enforces affine consumption via ownership (neither \texttt{Copy} nor \texttt{Clone},
+        checked by \texttt{compile\_fail} doctests) rather than verified code extraction.
+  \item \textbf{Transcript-bound key derivation and independent verification.} Every party verifies
+        that \texttt{ClientHello} carries the joint $\mathrm{ek}$, extracts $c$ from
+        \texttt{ServerHello}, hashes $TH = \mathrm{Hash}(\mathrm{ClientHello}\|\mathrm{ServerHello})$
+        into $\HKDF$ before deriving $\CHTS,\SHTS,\MS$, and checks the WebPKI chain,
+        \texttt{CertificateVerify}, and \texttt{Finished}.
+\end{enumerate}
+
+Dropping hypothesis~(2) is fatal. On a one-coefficient $\Z_{3329}$ PKE (\texttt{Attack.lean}),
+mauling $(u, v)\mapsto(u, v+1)$ recovers a 1-bit secret predicate in one decapsulation query and
+zero random-oracle queries when $c$ is unbound, whereas binding $c$ into the key derivation
+collapses that attacker's advantage to $0$:
+
+\LeanThmUnboundAttack
+\LeanThmBoundAttackFails
+
+\paragraph{Mechanized Two-Oracle ROM Bounds Through Opened Handshake Secrets.}
+In \texttt{lean-games/} (importing \nolinkurl{lean/PqTlsn/Spec/MlKem.lean}, which passes all 66
+NIST ACVP vectors via \texttt{pqtlsn-mlkem-kat}), we model TLS~1.3 over \texttt{realPke p}
+($p\in\{\texttt{mlkem768}, \texttt{mlkem1024}\}$) with two classical random oracles ---
+$G(\cdot\,\|\,H(\mathrm{ek}))$ and $\HMAC$ on length-disjoint $\HKDF$ domains --- against an
+adversary controlling the X25519 share $\mathrm{aux}^*$ and making $q_H$ hash queries plus one
+decapsulation query:
+
+\LeanThmTlsRealSha
+
+Because \texttt{pqtlsn} opens $\CHTS$ and $\SHTS$ so parties verify certificates and
+\texttt{CertificateVerify} outside MPC, \texttt{KeyScheduleOpen.lean} and
+\texttt{MasterSecret.lean} grant the adversary \emph{every} $\mathrm{Derive\text{-}Secret}(\mathsf{HS}^*, \cdot)$
+except $\dHS^* = \mathrm{Derive\text{-}Secret}(\mathsf{HS}^*, \texttt{"derived"}, \texttt{""})$.
+A decapsulation query landing on $\mathsf{HS}^*$ now returns values the adversary already knows,
+eliminating the transcript-collision term and bounding distinguishing advantage down to
+$\MS^* = \HKDF\text{-}\mathrm{Extract}(\dHS^*, 0^L)$:
+
+\LeanThmTlsOpenRealSha
+\LeanThmMsRealSha
+
+Conversely, for \texttt{X25519MLKEM768} when ML-KEM is broken (adversary-chosen $K$),
+\texttt{Hybrid.lean} proves split-key pseudorandomness~\cite{GHP2018} of
+$\HKDF\text{-}\mathrm{Extract}(\mathrm{salt}, K\|\mathrm{ss})$ under opened sibling secrets up to
+$q_H\cdot\texttt{advPred}$:
+
+\LeanThmHybridSkLe
+
+\noindent\emph{Assumptions:} (i)~IND-CPA of \texttt{realPke p} appears explicitly as \texttt{advCpa}
+(Module-LWE is not reduced in Lean); (ii)~random oracles are classical (the QROM $O(q^2)$ bound
+of~\cite{JMZ2023} Thm.~4.2 is unmechanized); (iii)~\texttt{sk\_le} abstracts X25519 via
+\texttt{advPred}; and (iv)~MPC composition (that execution leaks nothing beyond one decapsulation
+and opened $\CHTS/\SHTS$) is argued at the protocol layer rather than in UC.
+
+% ===========================================================================
+\section{Local-Rounding ML-KEM Decode}
+\label{sec:rounding}
+
+\paragraph{Additive Key Generation and Share Decryption.}
+After coin-tossing matrix seed $\rho\in\{0,1\}^{256}$, the parties sample additive key shares
+$(s_i, e_i)\in R_q^k\times R_q^k$ ($R_q = \Z_q[X]/(X^{256}+1)$, $q=3329$) in one garbled circuit
+(\texttt{cbd2\_count.xorand}, $3$~ANDs/coeff across $2k\cdot 256$ coefficients) by XORing per-party
+random bits: if \emph{at least one} party supplies uniform bits, $(s,e)=\sum_i(s_i,e_i)$ has the
+exact FIPS~203 $\mathrm{CBD}_2$ law (\nolinkurl{keygen_noise_exact}, Table~\ref{tab:axioms}).
+Commit-then-reveal of $\hat{t}_i = \hat{A}\circ\hat{s}_i + \hat{e}_i$ yields
+$\mathrm{ek} = \mathrm{ByteEncode}_{12}(\sum_i \hat{t}_i)\|\rho$. On ciphertext $c=(c_1,c_2)$,
+party~$0$ computes $w_0 = v' - \mathrm{NTT}^{-1}(\hat{s}_0^\top\circ\mathrm{NTT}(u'))$ and seats
+$i\ge 1$ compute $w_i = -\mathrm{NTT}^{-1}(\hat{s}_i^\top\circ\mathrm{NTT}(u'))$ locally, giving
+$\sum_{i=0}^{n-1} w_i \equiv w \pmod{3329}$.
+
+\paragraph{Circle Homomorphism $\Z/3329\Z \to \Z/2^k\Z$.}
+FIPS~203 decodes each coefficient $w\in [0,q)$ to $1$ iff $q/4 < w < 3q/4$ (\texttt{SpecOne}).
+Summing two shares modulo $3329$ in Boolean logic (\texttt{add\_mod\_q.xorand}) costs
+$36\times 256 = 9{,}216$~ANDs before the two comparisons. Adapting Algorithm~13 of Coron
+et~al.~\cite{CoronEtAl2022}, each party $p\in\{0,\dots,n-1\}$ instead maps $w_p$ locally onto the
+power-of-two circle $\Z/2^k\Z$:
+\begin{equation}
+  r_p := \left\lfloor \frac{2^{k+1} w_p + q}{2q} \right\rfloor \bmod 2^k \in \Z/2^k\Z.
+  \label{eq:local-round}
+\end{equation}
+Each share incurs rounding error at most $\frac{1}{2}$, so $S = (\sum_{p=0}^{n-1} r_p)\bmod 2^k$
+approximates $2^k w/q \pmod{2^k}$ within $|\varepsilon|\le n/2$. Modular wrap-around is free bit
+truncation, and the middle-half test $2^{k-2} \le S < 3\cdot 2^{k-2}$ reduces to $S_{k-1}\oplus S_{k-2}$
+(zero comparison ANDs). With Lean's ripple-carry adder \texttt{addN} ($k-1$ ANDs per two-input add;
+depth $k-1$, free in constant-round garbling, reducible to depth~$3$ via parallel-prefix),
+\texttt{PqTlsn.Circuit.Decode} emits $5\times 256 = \mathbf{1{,}280\text{\textbf{ ANDs}}}$ at
+$n=2, k=6$ ($1{,}536$~ANDs at $k=7$ via \nolinkurl{rounded_seven}), $2{,}560$ at $n=3, k=6$,
+$4{,}608$ at $n=4, k=7$, and $6{,}144$ at $n=5, k=7$. Outside margin $nq/2^{k+1}$ from $q/4$ and
+$3q/4$ (\texttt{Clear}), rounded decode equals \texttt{SpecOne}, and constructive witnesses prove
+that shrinking the margin by $\frac{1}{4}$ fails:
+
+\LeanThmRoundSix
+\LeanThmRoundSixTight
+\LeanThmDecodeTwo
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rrrrrr cccc@{}}
+\toprule
+ & & \multicolumn{2}{c}{\textbf{Emitted ANDs}} & \textbf{Emitted} & \textbf{Exact Margin} & \multicolumn{2}{c}{\textbf{ML-KEM-768 Fail Prob.}} & \multicolumn{2}{c}{\textbf{ML-KEM-1024 Fail Prob.}} \\
+$n$ & $k$ & /coeff & $\times 256$ & \textbf{Depth} & \texttt{Clear} $/4$ & \textbf{Lean (worst $\hat{A}$)} & \textbf{Indep.\ Est.} & \textbf{Lean (worst $\hat{A}$)} & \textbf{Indep.\ Est.} \\
+\midrule
+\DecodeRoundingTableRows
+\bottomrule
+\end{tabular}
+\caption{Local-rounding decode circuits (\texttt{decode\_rounded\_*.xorand}), mechanized worst-case
+failure bounds (\nolinkurl{honest_fail_numbers}, valid for \emph{every} matrix $\hat{A}$), and
+independent-compression convolution estimates (\texttt{analysis/decode\_failure.py}).}
+\label{tab:decode}
+\end{table}
+
+Composing NTT invertibility in $R_q$ (\texttt{MlKemAlgebra.lean}) with \texttt{Decode.lean},
+\nolinkurl{shares_are_mlkem} (Table~\ref{tab:axioms}) proves exact agreement with FIPS~203
+$\mathrm{ek}$ and \texttt{decapsNoFo} whenever \texttt{AllClear} holds. In
+\texttt{DecodeFailure.lean}, coordinate-factored Chernoff bounds over $\mathrm{CBD}_2$ (rational
+bases $6/5$ for ML-KEM-768, $11/9$ for ML-KEM-1024) bound compression rounding deterministically
+for \emph{every} public matrix $\hat{A}$ (\nolinkurl{honest_fail_numbers}, Table~\ref{tab:decode}):
+even with the $59$--$68$-bit penalty over FIPS~203's independence heuristic, failure probability is
+$\le 2^{-75}$ (ML-KEM-768, $n=2$) and $\le 2^{-94}$ (ML-KEM-1024, $n=2$), and any failure merely
+aborts a single-use handshake without weakening IND-1CCA.
+
+% ===========================================================================
+\section{MPC Engines, Quorum Release, and TDX Attestation}
+\label{sec:mpc}
+
+\paragraph{Post-Quantum Oblivious Transfer Stack.}
+All engines in \texttt{pqtlsn-mpc} share one OT substrate (\nolinkurl{crates/pqtlsn-crypto/src/ot/})
+over ML-KEM-1024 + ML-DSA-87 sealed links (\texttt{seal\_links = true}):
+\begin{itemize}[leftmargin=1.5em,itemsep=1.5pt]
+  \item \textbf{Base OT:} Masny--Rindal Endemic 1-of-2 OT~\cite{MasnyRindal2019} (\S D.3) over
+        ML-KEM-1024 K-PKE sends $3{,}104\text{\,B}$ from receiver ($r_0\|r_1\|\rho$) and
+        $3{,}136\text{\,B}$ from sender (two ciphertexts) per OT ($5.54\text{\,MB}$ per party pair
+        in $6$~rounds), hashing $(\texttt{sid}, i)$ into every query to block the
+        McQuoid--Rosulek--Roy batching attack~\cite{MRR2021}. \emph{Boundary:} Corollary~D.7 holds
+        only stand-alone in the classical programmable ROM (rewinding loss $Q, Q^2$; original UC
+        claim withdrawn; no QROM proof), and raw K-PKE sits outside FIPS~203's validated boundary.
+  \item \textbf{Silent COT:} Ferret~\cite{YangEtAl2020Ferret} expands base OTs under LPN into
+        IT-MAC bits $M = K\oplus x\Delta$ and $\F_2$ Beaver triples ($40$-bit statistical triple
+        check, $99.9$--$100.0\text{\,B}$ per verified triple in 2PC).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}l r >{\raggedright\arraybackslash}p{6.8cm}@{}}
+\toprule
+\textbf{Emitted Lean Artifact} & \textbf{Raw ANDs} & \textbf{Function \& Mechanized Theorem} \\
+\midrule
+\CircuitArtifactTableRows
+\bottomrule
+\end{tabular}
+\caption{AND-row counts of Lean-emitted circuits (\texttt{.xorand}) and stage programs
+(\texttt{.prog}) checked by \texttt{./lean/circuits.sh check}. MPC loading folds away AND gates
+with fixed public operands (TLS~1.3 labels, public Poly1305/GHASH blocks).}
+\label{tab:circuits}
+\end{table}
+
+\paragraph{Three \texttt{HandshakeEngine} Realizations.}
+One \texttt{HandshakeEngine} trait (\texttt{session.rs}) drives the Table~\ref{tab:circuits}
+artifacts under three trust/bandwidth regimes:
+\begin{enumerate}[leftmargin=1.8em,itemsep=2pt]
+  \item \textbf{Authenticated Garbling (\texttt{krrw.rs}, \texttt{ywz.rs}):} 2-party KRRW18
+        half-gates~\cite{KRRW2018} ($257$~bits/AND, $33.7$--$33.9\text{\,B/AND}$ online, fixed-key
+        AES CCRH~\cite{GKWY2020}, ParallelHash256 MAC checks) and 3-to-5-party YWZ20 partial
+        half-gates~\cite{YWZ2020} ($197.2, 492.5, 917.9\text{\,B/AND}$ online). Garbling runs ahead
+        of \texttt{ClientHello}. Active wire MACs enforce \textbf{(I2)} strictly (\emph{peek
+        resistance}): $P$ cannot learn $\SATS$ before committing $C_{\mathrm{tls}}$.
+  \item \textbf{Asymmetric Garble-then-Prove (\texttt{gtp.rs}):} Because notary handshake inputs
+        are single-use, $P$ garbles once via Rosulek--Roy three-halves~\cite{RosulekRoy2021}
+        ($197$~bits/AND); only after $C_{\mathrm{tls}}$ is committed does the notary reveal its
+        inputs so $P$ proves honest garbling in QuickSilver~\cite{XieEtAl2024GTP,YangEtAl2021QuickSilver}
+        (soundness $(t+3)/2^{128}$ for $t$ ANDs, $1$~bit/AND), cutting offline traffic
+        $16.5\times$ ($98.44\to 5.96\text{\,MB}$). Output stages execute GTP's commit-then-compare
+        label equality test ($1$~RTT, $64\text{\,B}$) to block Huang--Katz--Evans output-skew
+        probes~\cite{HKE2012} (\S III-C). \emph{Trade-off:} GTP prevents forged receipts but is
+        \textbf{not peek-resistant}; a malicious $P$ may garble a key-extracting circuit, read the
+        response, and abort without a receipt.
+  \item \textbf{Repaired Post-Quantum Ticket-to-Hide Resumption (\texttt{resumption.rs}):} For
+        same-region TLS~1.3 \texttt{psk\_dhe\_ke} resumption~\cite{LittleRocheVaria2026}, an
+        off-path notary first obtains a \texttt{NewSessionTicket} and PSK over a relayed PQ
+        handshake, then performs full-FO \texttt{ML-KEM.Decaps} locally on the resumed session while
+        $P$ holds transcript hashes $(h_1, h_2)$; only four $\HKDF\text{-}\mathrm{Expand}$ calls
+        cross 2PC ($10.2\text{\,MB}$ online). In ePrint~2026/540 \S 5.5, leaving the prover's inner
+        SHA-256 chaining digest $h_c$ unconstrained breaks domain separation: $P$ can feed the inner
+        digest of \texttt{"tls13 derived"} into the Stage-1 $\CHTS$ slot, obtain
+        $\HMAC(\mathsf{hs}, \texttt{"tls13 derived"})$, derive $\MS$ and $\SATS$ offline, and forge
+        responses. We retain the garbled outer compression (\texttt{tth\_outer\_sha256},
+        $45{,}264$~ANDs) and bind every inner digest to its fixed TLS~1.3 label and committed
+        transcript hash in QuickSilver (\texttt{tth\_inner\_hs\_sha256},
+        \texttt{tth\_inner\_ap\_sha256}; $1$~bit/AND, zero garbled gates), rejected live by
+        \nolinkurl{a_prover_feeding_the_derived_digest_gets_no_receipt}. Because deployed Encrypted
+        Client Hello (ECH) configs use classical X25519, signed receipts record
+        \texttt{NotaryPosition::OffPath}.
+\end{enumerate}
+
+\LeanThmResumpOuter
+\LeanThmResumpInner
+
+\paragraph{Whole-Stage Key Schedule, Request Grammar, and Tag Checks.}
+Rather than opening intermediate HMAC states, \texttt{pqtlsn} evaluates the RFC~8446 key schedule
+inside kernel-verified stage programs (\nolinkurl{handshake_eval}, \nolinkurl{hybrid_eval},
+\nolinkurl{appStage_eval}, \nolinkurl{satsCommit_eval} in Table~\ref{tab:axioms};
+\nolinkurl{satsCommit_eval} shown below) with all TLS~1.3 labels hardcoded:
+
+\LeanThmSatsCommitEval
+
+\noindent Private request headers pass a strict HTTP/1.1 parser and an in-MPC printable-ASCII gate
+(\texttt{printable\_ascii.xorand}, $9$~ANDs/B) with public \texttt{Content-Length}, preventing
+header smuggling. For \texttt{ChaCha20-Poly1305}, passively multiplied Poly1305 key powers $r^j$
+carry $\F_{2^{130}-5}$ IT-MACs checked at a random point inside \texttt{req\_tag\_n<n>}
+(\nolinkurl{reqTag_eval}) before releasing the tag; for AES-GCM, GHASH runs directly inside the
+garbled circuit. Optional \texttt{respcheck} (\nolinkurl{respRecord_eval},
+\nolinkurl{gcm_record_eval}) verifies every server AEAD tag inside MPC before commitment.
+
+\paragraph{Zero-AND $(t, N)$ Deferred Release and Optional Intel~TDX Attestation.}
+At the end of \texttt{app\_stage}, $P$ holds a committed pad $P_{\mathrm{otp}}$
+(\nolinkurl{padCommit_eval}), all parties hold
+$\mathrm{Keccak\text{-}256}(\texttt{"pqtlsn/sats"}\|\SATS)$, and seats receive either
+$\SATS\oplus P_{\mathrm{otp}}$ (\nolinkurl{mask_eval}) or $(t, N)$ Shamir shares over $\F_{2^8}$
+(\nolinkurl{release_eval}). Because fixed-point evaluation in $\F_{2^8}$ is $\F_2$-linear,
+\texttt{release\_shares\_h32} requires \textbf{zero AND gates}:
+
+\LeanThmMaskEval
+
+\noindent Seats sign \texttt{pqtlsn/statement} v1 with ML-DSA-87 (\texttt{pqtlsn-receipt/5}) and
+release shares once $t$~signatures assemble; Gao Reed--Solomon decoding recovers from $e$~corrupt
+shares whenever $2e\le r-t$.
+
+The core notary workspace depends on \emph{zero} blockchain crates (enforced across Cargo metadata
+and release binaries by \texttt{./ci/separation.sh}); external settlement attaches solely via
+\texttt{pqtlsn\_mpc::release} (\texttt{DeferredSeat}, \texttt{SeatHold}, \texttt{DeferredProver}).
+In the separate \texttt{sol/} workspace, \texttt{pqtlsn-attest} (\texttt{no\_std}, $36/36$ tests passing
+including $13$ real Intel~TDX quotes) enables dual-mode trust --- independent $(t, N)$ operators or
+Intel~TDX seats whose quote \texttt{REPORTDATA} commits to
+{\small\[
+  \mathrm{SHA\text{-}256}\bigl(\texttt{"pqtlsn/seat-attest/v2"} \| \mathrm{program} \| \mathrm{genesis} \| \mathrm{pk}_{\mathrm{Jorts}} \| \mathrm{Keccak}(\mathrm{pk}_{\mathrm{ML\text{-}DSA}})\bigr) \,\|\, \mathrm{slot\_hash},
+\]}
+binding a stateful hash-based WOTS+C key ($\mathrm{pk}_{\mathrm{Jorts}}$, Everyday80, $2^{16}$
+leaves, $988\text{\,B}$ signatures), the ML-DSA-87 transport key, and a $512$-slot
+($\approx 3.4\text{\,min}$) freshness anchor. Measurements separate reproducible image registers
+(\texttt{RTMR1..3}, \texttt{MRCONFIGID}, \texttt{MROWNERCONFIG}) from cloud-boot platform registers
+(\texttt{MRTD}, \texttt{RTMR0}, \texttt{TDATTRIBUTES}, \texttt{XFAM}), rejecting debug or
+\texttt{MIGRATABLE} TDs and sealing keys only in volatile memory. \emph{TEE boundaries:} TDX quotes
+use classical ECDSA P-256, trust Intel's TCB and cloud TDVF, remain exposed to physical DRAM
+interposers (BadRAM, Battering~RAM, TEE.fail) and non-constant-time garbling side channels, and
+carry a $7\text{\,d}+2\text{\,d} = 9$-day collateral/registration revocation window.
+
+% ===========================================================================
+\section{Zero-Expansion Garbled RAM over \texorpdfstring{$\SATS$}{SATS0}}
+\label{sec:gram}
+
+\paragraph{The Zero-Expansion Ciphertext Identity.}
+Proving a $Q$-hop adaptive predicate (binary search, pointer/DFA traversal) over an $N$-word
+committed response ($M = 64N$ bits; $512\text{\,KiB}$ at $N = 65{,}536$) costs $O(QN)$ gates by
+linear scan, whereas \texttt{epiGRAM}~\cite{HeathKolesnikovOstrovsky2022} transmits $\lambda M =
+128M$ wire-label bits ($67.11\text{\,MB}$ at $512\text{\,KiB}$) before read~$1$. Concise Garbled
+RAM~\cite{GoyalSahaYang2026} (ePrint~2026/3133) reduces initial memory to $2M$ bits via $1\times$
+PRF-masked tables. For a committed \texttt{ChaCha20-Poly1305} TLS~1.3 response $C_{\mathrm{tls}}$,
+we do better: under XOR keystream shares $K_P \oplus K_N = \mathrm{Keystream}(\SATS)$, defining
+$M_P := C_{\mathrm{tls}} \oplus K_P$ yields $(C_{\mathrm{tls}}\oplus K_P)\oplus K_N = M_{\mathrm{plain}}$
+(\texttt{[Mechanized-Def]}):
+
+\LeanThmGramSatsZeroExp
+
+\noindent Because both parties already hold $C_{\mathrm{tls}}$ (checked by one $32\text{\,B}$
+\texttt{Keccak-256} digest), \nolinkurl{ConciseSats0Gram::from_sats0_chacha} (\texttt{gram.rs})
+sends \textbf{$0\text{\,B}$ of initial table wire labels}, binds the joint key inside a one-time
+KRRW18 stage evaluating \nolinkurl{satsCommit_eval} against $\mathsf{sats\_commit}$ (with
+\texttt{nonce} and \texttt{base\_counter} hashed into \texttt{Stage.id}, preventing key-share
+grinding), and unmasks only the $Q$ accessed words via \texttt{chacha20\_block.xorand}
+($10{,}408$~ANDs/hop). For non-TLS shared buffers, \nolinkurl{from_raw_shares} implements the
+$2M$-bit ($64\times$ below \texttt{epiGRAM}; \nolinkurl{concise_init_64x_smaller_than_epigram})
+two-sided AES-128 mode (\texttt{aes128\_expand} once, \texttt{aes128\_cipher} per hop;
+\nolinkurl{concise_table_unmask_eq}, Table~\ref{tab:axioms}).
+
+\paragraph{Protocol Structure: Authenticated GGM-DPF Reads vs.\ 1-RTT \texttt{triGRAM} Tapes.}
+Unlike theoretical constant-round Concise GRAM~\cite{GoyalSahaYang2026}, \texttt{ConciseSats0Gram}
+separates interactive DPF reads from constant-round tape logic at address
+$\mathrm{idx}\in\{0,\dots,N-1\}$ ($d = \lceil\log_2 N\rceil$); local work per read is $O(N)$
+while communication is sublinear ($O(\log N\cdot\lambda)$ per hop):
+\begin{enumerate}[leftmargin=1.8em,itemsep=1.5pt]
+  \item \textbf{KRRW18-Authenticated GGM-DPF + 1-Bit Check + PRF Unmasking:}
+        \nolinkurl{dpf_read_concise_table} expands a $d$-level GGM tree inside KRRW18 stages: at
+        each level, both parties input their child-seed XOR sums into \nolinkurl{Party::run_stage}
+        ($128$~ANDs/level) to compute $\mathrm{cw} = (R_0\oplus R_1)\oplus\alpha\cdot((L_0\oplus R_0)
+        \oplus(L_1\oplus R_1))$ and $(\mathrm{tcw}_L, \mathrm{tcw}_R)$, opening \emph{only} those
+        three values under MAC checks. Leaf correction words $(\mathrm{cw}_G, \mathrm{cw}_E)$ open
+        from a $0$-AND stage (no raw leaf sums on the wire). Post-DPF joint coins
+        $\beta_0,\dots,\beta_{d-1}\in\F_{2^{128}}$ evaluate $P_\beta(\mathrm{idx}) =
+        \prod_{k:\mathrm{idx}_k=1}\beta_k$ inside KRRW18 ($(d-1)\cdot 128$~ANDs) and compare all
+        five unit-vector and IT-MAC payload equations (under $\Delta_G,\Delta_E$) inside one
+        $639$-AND stage opening \emph{one equality bit} (eliminating offline index-dictionary probes
+        on abort), followed by \texttt{ChaCha20Block} or two \texttt{Aes128Cipher} blocks. Forging
+        a share or redirecting the index requires guessing $\Delta$ ($2^{-128}$); an active keygen
+        deviation yields at most a 1-bit selective-failure predicate on $\mathrm{idx}$ before abort.
+  \item \textbf{1-RTT \texttt{triGRAM} Tapes and Symmetric Merge Overlay:} \texttt{AuthBits}
+        convert with zero communication into \texttt{triGRAM}~\cite{HeathKolesnikovOstrovsky2023TriGRAM}
+        wires $E = G\oplus x\cdot(\Delta_G,\Delta_E,1)$ supporting Free-XOR, 0-ciphertext Buffers
+        ($x/s$), Joins ($L\bowtie R$), and 2-Join ANDs streamed in \textbf{1-RTT}
+        (\texttt{Notary}$\to$\texttt{Prover}, \texttt{run\_tri\_tape}, with hard pre-allocation
+        tape-length bounds). Ephemeral writes append to a bounded-\texttt{max\_queries}
+        \texttt{WriteOverlay} compacted via symmetric Batcher odd-even garbled merge (zero DDH,
+        following~\cite{LiuLiuLuoHeath2026}, ePrint~2026/761) and right-to-left last-write-wins
+        deduplication.
+\end{enumerate}
+
+\paragraph{Spec-Level Lean Models: GGM Hiding, Plaintext Overlay, and Label-MAC Soundness.}
+\texttt{ConciseGarbledRam.lean} mechanizes spec-level algebra, plaintext semantics, and MAC
+soundness (not code refinement of \texttt{gram.rs} or the Batcher sort): (i)~one-level GGM
+correction-word hiding (\nolinkurl{cw_open_hides_index_and_onpath_seed} below;
+\nolinkurl{cw_open_index_hiding_bijection}, \nolinkurl{cw_open_corrects_lose_child} in
+Table~\ref{tab:axioms}); (ii)~plaintext \texttt{IdealRam} equivalence
+(\nolinkurl{concise_gram_overlay_read_write_correct}), leveled max-epoch lookup refinement
+(\nolinkurl{epochOverlayLookup_eq_overlayLookup}), and sorted-run deduplication under
+\texttt{AddrContiguous} (\nolinkurl{sorted_overlay_dedup_preserves_lookup}); (iii)~\texttt{triGRAM}
+Free-XOR/Buffer-Join invariants and exact $2^{-\lambda}$ control-reveal MAC soundness (\textbf{1}
+of $2^\lambda$ keys accepts any bit-flip forgery); and (iv)~$64\times$ initial ratio and closed-form
+bit-cost inequalities (\texttt{[Mechanized-Def]}, omitting the constant per-hop PRF/setup terms
+measured in Table~\ref{tab:gram-scaling}):
+
+\LeanThmGramCwHiding
+\LeanThmGramOverlayCorrect
+\LeanThmTriMacForgery
+\LeanThmGramSublinear
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}l r r r r r l@{}}
+\toprule
+\textbf{Mode} & \textbf{Memory $N$} & \textbf{Init} & \textbf{Est.\ Query ($Q=16$)} & \textbf{Total Wire} & \textbf{epiGRAM Init} & \textbf{Reduction} \\
+\midrule
+\GramScalingTableRows
+\bottomrule
+\end{tabular}
+\caption{Online wire traffic of \texttt{ConciseSats0Gram} at $Q=16$ adaptive hops
+(\nolinkurl{gram::tests}, commit \texttt{\PaperCommit}, pre-filled triples). \emph{Est.\ Query} is
+the module's gate-based query estimate; \emph{Total Wire} is transport-measured
+(\texttt{net::Stats}, including the one-time \texttt{satsCommit\_eval} or \texttt{aes128\_expand}
+setup stage). Across $16\times$ memory growth ($4{,}096\to 65{,}536$ words), \texttt{Sats0ChaCha}
+total wire scales by $\GramZcRatio\times$ (\texttt{RawShares} queries by $\GramRawQRatio\times$).}
+\label{tab:gram-scaling}
+\end{table}
+
+\paragraph{Gadgets, Scaling, and Malicious-Fault Verification.}
+Two receipt-bound gadgets emit \texttt{Keccak-256}-bound \nolinkurl{GramPredicateAttestation}
+records over $(\mathsf{TableBinding},\allowbreak\; \mathsf{query\_spec\_digest},\allowbreak\;
+Q,\allowbreak\; N,\allowbreak\; \text{verdict},\allowbreak\; \mathsf{disclosed\_value})$ where
+$\mathsf{TableBinding}$ commits to $(\mathsf{resp\_commit},\allowbreak\; \mathsf{sats\_commit},
+\allowbreak\; \mathsf{zero\_copy},\allowbreak\; \mathsf{nonce},\allowbreak\;
+\mathsf{base\_counter})$:
+\nolinkurl{SortedBinarySearchQuery} ($\lfloor\log_2 N\rfloor+1$ reads; $14$~reads on $16{,}383$
+64-bit \texttt{(key, val)} records, with the strictly-ascending-keys precondition for
+non-membership bound in \texttt{query\_spec\_digest}) and \nolinkurl{BoundedDfaOrPointerPathQuery}
+($Q$-hop pointer/DFA traversal enforcing $\mathrm{idx} < N$ obliviously to block padding ghost
+words, rejecting out-of-range \texttt{start\_ptr}, and writing cycle-guard tag \texttt{0xFFFF} into
+\nolinkurl{WriteOverlay}). Because per-hop ChaCha20/KRRW18 constants dominate at small $N$
+($\GramZcFourWireMB\text{\,MB}$ vs.\ $4.19\text{\,MB}$ \texttt{epiGRAM} init at $N=4{,}096$), total
+wire breaks even near $N\approx 12\text{K}$ words and reaches $\GramZcSixtyFourReduction\times$
+below \texttt{epiGRAM}'s $67.11\text{\,MB}$ init alone at $N=65{,}536$ ($\GramZcFourWireMB\to
+\GramZcSixtyFourWireMB\text{\,MB}$, $\GramZcRatio\times$ growth across $16\times$ memory;
+Table~\ref{tab:gram-scaling}). All $11/11$ \texttt{gram::tests} suites pass, including $10/10$
+active prover/notary fault injections (fixing the earlier \nolinkurl{NotaryCorruptTriJoin}
+self-canceling test mask) and dedicated regression tests for DPF transcript hiding, bounded tape
+headers, \texttt{sats\_commitment} binding, DFA padding bounds, and \texttt{max\_queries}
+enforcement.
+
+% ===========================================================================
+\section{Measured Performance}
+\label{sec:eval}
+
+All benchmarks ran on December~13, 2026 (\texttt{pqtlsn} \texttt{v0.1.0}, commit \texttt{\PaperCommit}) on an Apple M2 Max ($96\text{\,GB}$
+RAM, \texttt{rustc 1.98.0-nightly (2026-06-20)}, Lean~4.36.0, \texttt{--release}) with sealed
+ML-KEM-1024 / ML-DSA-87 links. In-process server runs execute all parties as threads on one host
+with a hidden credential header; byte counts, round counts, and online AND counts are deterministic.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}l c l l r r r r r r@{}}
+\toprule
+ & & & & \multicolumn{2}{c}{\textbf{Offline}} & \multicolumn{3}{c}{\textbf{Online}} & \textbf{Online} \\
+\textbf{Engine} & $t/N$ & \textbf{Group} & \textbf{Suite} & \textbf{s} & \textbf{MB} & \textbf{s} & \textbf{MB} & \textbf{Rnd} & \textbf{ANDs} \\
+\midrule
+\OfflineBenchTableRows
+\bottomrule
+\end{tabular}
+\caption{In-process TLS~1.3 performance (\texttt{pqtlsn} \texttt{v0.1.0}, commit \texttt{\PaperCommit}). GTP and Resumption garble ahead
+and verify in QuickSilver after response commitment (\texttt{---} = no online authenticated-AND
+counter). The \texttt{2/3} \texttt{MLKEM1024} ChaCha20 run injects a corrupt share from seat~2 and
+verifies commitment rejection plus Gao Reed--Solomon recovery.}
+\label{tab:offline-bench}
+\end{table}
+
+Table~\ref{tab:offline-bench} shows four structural relationships:
+(i)~pure \texttt{MLKEM1024} matches hybrid \texttt{X25519MLKEM768} in 2PC wire volume
+($29.16$ vs.\ $28.93\text{\,MB}$ authenticated; $21.68$ vs.\ $21.66\text{\,MB}$ asymmetric) while
+saving $6$~online rounds ($66$ vs.\ $72$) by omitting X25519 scalar multiplication;
+(ii)~Asymmetric GTP cuts offline traffic $16.5\times$ ($98.44\to 5.96\text{\,MB}$) and online
+traffic $26\%$, and repaired Resumption halves online traffic again to $10.16$--$10.23\text{\,MB}$
+($60$~rounds, $0.34$--$0.37\text{\,s}$), including the inner SHA-256 QuickSilver proof;
+(iii)~\texttt{AES-128-GCM} drops the $129\text{K}$-gate Poly1305 tag check ($72\to 52$~rounds,
+$25.69\text{\,MB}$ online), whereas \texttt{AES-256-GCM-SHA384} doubles key-schedule ANDs
+($1{,}619{,}987$ vs.\ $764{,}413$) because SHA-512 compression costs $58{,}040$~ANDs against
+SHA-256's $22{,}632$; and
+(iv)~YWZ20 online cost scales quadratically with active computing seats ($33.8, 197.2, 492.5,
+917.9\text{\,B/AND}$ for $2..5$ parties, reaching $1.05\text{\,GB}$ and $8.03\text{\,s}$ at $3/4$).
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}l l l r r r r r r r@{}}
+\toprule
+\textbf{Live Host} & \textbf{Group} & \textbf{Engine} & \textbf{Off.\,MB} & \textbf{Onl.\,MB} & \textbf{Rnd} & \textbf{Wall\,s} & \textbf{RSS\,GB} & \textbf{Resp.\,B} & \textbf{ANDs} \\
+\midrule
+\LiveBenchTableRows
+\bottomrule
+\end{tabular}
+\caption{Live public-internet notarizations on December~13, 2026 (\texttt{pqtlsn notarize --suite
+chacha20 --disclose --report}), verified against Mozilla WebPKI roots (\texttt{pqtlsn verify
+--unpinned --json}; all four return \texttt{HTTP/1.1 200 OK} with
+\nolinkurl{certificate_chain_valid = true} and \nolinkurl{response_bound = true}).}
+\label{tab:live-bench}
+\end{table}
+
+Against live servers (Table~\ref{tab:live-bench}), \nolinkurl{www.google.com} negotiates both pure
+\texttt{MLKEM1024} ($1.62\text{\,s}$ asymmetric, $1.17\text{\,GB}$ RSS, $91.7\text{\,KB}$ payload;
+$3.01\text{\,s}$ authenticated, $3.70\text{\,GB}$ RSS) and \texttt{X25519MLKEM768}, whereas
+\nolinkurl{pq.cloudflareresearch.com} negotiates \texttt{X25519MLKEM768} ($2.41\text{\,s}$ /
+$3.17\text{\,s}$) and rejects pure ML-KEM.
+
+% ===========================================================================
+\section{Related Constructions}
+\label{sec:related}
+
+\begin{table}[t]
+\centering
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{} >{\raggedright\arraybackslash}p{2.4cm} >{\raggedright\arraybackslash}p{1.9cm} >{\centering\arraybackslash}p{0.9cm} >{\centering\arraybackslash}p{1.05cm} >{\raggedright\arraybackslash}p{2.25cm} >{\raggedright\arraybackslash}p{6.5cm}@{}}
+\toprule
+\textbf{System / Work} & \textbf{Scope} & \textbf{PQ KE?} & \textbf{Peek?} & \textbf{Model} & \textbf{Key Trade-Off vs.\ \texttt{pqtlsn}} \\
+\midrule
+DECO~\cite{ZhangEtAl2020DECO} / TLSNotary~\cite{TLSNotary2014} & Classical TLS oracle & No & DECO: Yes; DEAP: No & Malicious 2PC (ECDHE) & Classical ECDHE only; DEAP leaks to malicious garbler on abort (like Asymmetric GTP). \\
+\addlinespace[2.5pt]
+DiStefano~\cite{CeliEtAl2025DiStefano} & Multi-server TLS~1.3 oracle & No & Yes & Malicious 2PC + ring sig & Hides server identity among $N$ servers; classical ECDHE; commits flight before opening $\SHTS$. \\
+\addlinespace[2.5pt]
+Proxying Is Enough~\cite{LuoEtAl2025Proxying} & Proxy TLS~1.3 oracle & Server-dep. & N/A (proxy) & Verifier as inline proxy & $60$--$90\%$ faster when response is public to proxy \& credentials hidden via \texttt{KeyUpdate}; no post-commit private RAM queries. \\
+\addlinespace[2.5pt]
+Ticket to Hide~\cite{LittleRocheVaria2026} (ePrint 2026/540) & Multi-server resumed TLS~1.3 & Noted (\S 5.7), unbuilt & \textbf{No} (GTP) & Malicious 2PC, off-path $V$ + ECH & Lowest wire bytes ($10.2\text{\,MB}$ online in \texttt{pqtlsn}), but needs ticket resumption, ECH is classical X25519, and \S 5.5 inner HMAC had a forgery gap (repaired here). \\
+\addlinespace[2.5pt]
+MPC ML-KEM~\cite{TaLiuChauWang2026} (ePrint 2026/2220) & Full threshold FIPS~203 KEM & Yes (multi-use) & N/A & Semi-honest + trusted preproc. & Preserves reusable IND-CCA2 decapsulation (Scheme~A: $217$/$289$ rounds, $1.05$/$1.35\text{\,MB}$/party for 768/1024); \texttt{pqtlsn} drops FO for single-use ephemeral TLS shares to get active MPC in $10$--$16$ handshake rounds ($65$--$72$ full-TLS online rounds). \\
+\addlinespace[2.5pt]
+\texttt{epiGRAM}~\cite{HeathKolesnikovOstrovsky2022} / \texttt{triGRAM}~\cite{HeathKolesnikovOstrovsky2023TriGRAM} & General Garbled RAM & Yes (sym.) & N/A & Semi-honest / Active 2PC & Constant-round $O(T\log^3 T\log\log T\cdot\lambda)$, but pays $\lambda M = 128M$ wire-label init ($67.11\text{\,MB}$ at $512\text{\,KiB}$). \\
+\addlinespace[2.5pt]
+\texttt{PicoGRAM}~\cite{GuEtAl2025PicoGRAM} & Practical Garbled RAM & \textbf{No} (DDH) & N/A & Semi-honest / DDH & Low concrete overhead from DDH-based routing; vulnerable to quantum discrete-log attacks. \\
+\addlinespace[2.5pt]
+Garbled Merge~\cite{LiuLiuLuoHeath2026} (2026/761) & Symmetric GRAM merge & Yes (OWF) & N/A & Symmetric GC & Eliminates DDH from GRAM merge ($\sim 3\times$ smaller merge); \texttt{ConciseSats0Gram} adopts symmetric merge for its write overlay. \\
+\addlinespace[2.5pt]
+Concise GRAM~\cite{GoyalSahaYang2026} (2026/3133) & Concise memory GRAM & Yes (OWF) & N/A & 2PC from OWF & $2M + \tilde{O}(T\lambda)$ communication (constant-round); \texttt{ConciseSats0Gram} specializes to $0\text{\,B}$ init on committed \texttt{ChaCha20} $\SATS$ ciphertexts using KRRW18-authenticated $O(\log N)$-round GGM-DPF + 1-RTT \texttt{triGRAM} tapes. \\
+\bottomrule
+\end{tabular}
+\caption{Comparison across TLS oracles, threshold ML-KEM, and Garbled RAM constructions.}
+\label{tab:related}
+\end{table}
+
+Table~\ref{tab:related} situates \texttt{pqtlsn} along three design axes. First, relative to
+\emph{Ticket to Hide}~\cite{LittleRocheVaria2026}, partitioned resumption requires fewer online
+bytes when a server issues same-region \texttt{psk\_dhe\_ke} tickets (some endpoints, e.g.\
+\nolinkurl{generativelanguage.googleapis.com}, issue tickets only intermittently) and the notary is
+off-path, but cannot hide server identity post-quantumly while deployed ECH remains X25519 and
+cannot enforce peek resistance or $(t, N)$ quorums; \texttt{pqtlsn} provides both shared-key and
+repaired resumption engines under one receipt format. Second, Ta et~al.~\cite{TaLiuChauWang2026}
+solve \emph{reusable} IND-CCA2 threshold ML-KEM (keeping full FO inside semi-honest MPC across
+$217/289$ rounds), whereas single-use TLS~1.3 client shares require only transcript-bound IND-1CCA,
+giving active security in $10$--$16$ handshake rounds ($65$--$72$ full-session rounds) with no
+trusted dealer. Third, \texttt{ConciseSats0Gram} trades the constant read rounds of
+\texttt{epiGRAM}~\cite{HeathKolesnikovOstrovsky2022}, \texttt{PicoGRAM}~\cite{GuEtAl2025PicoGRAM}
+(classical DDH), and ePrint~2026/3133~\cite{GoyalSahaYang2026} ($2M$-bit init) for
+KRRW18-authenticated $O(\log N)$-round GGM-DPF reads + 1-RTT \texttt{triGRAM} tapes in order to
+achieve $0\text{\,B}$ table expansion directly on committed \texttt{ChaCha20} ciphertexts.
+
+% ===========================================================================
+\section{Kernel Audit, Trust Boundaries, and Reproducibility}
+\label{sec:audit}
+
+Table~\ref{tab:axioms} audits all $49$ \texttt{.olean}-extracted theorems ($39$ in \texttt{PqTlsn},
+$10$ in \texttt{PqTlsnGames}) under Lean~4.36.0: every theorem depends only on subsets of
+$\{\texttt{propext}, \texttt{Classical.choice}, \texttt{Quot.sound}\}$, with zero \texttt{sorry},
+zero custom axioms, and zero \texttt{native\_decide}.
+
+\begin{center}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{longtable}{@{} >{\raggedright\arraybackslash}p{4.95cm} >{\raggedright\arraybackslash}p{3.45cm} l >{\raggedright\arraybackslash}p{4.55cm}@{}}
+\caption{Complete \texttt{.olean} kernel axiom audit emitted by \texttt{lean/ExtractPaperTex.lean} and \texttt{lean-games/ExtractGamesTex.lean} (49 theorems; Lean~4.36.0). Statements, defining modules (\texttt{env.getModuleIdxFor?}), and axiom footprints (\texttt{Lean.collectAxioms}) are kernel-derived; \texttt{[Mechanized]}/\texttt{[Mechanized-Def]} classes are labelled by hand.\label{tab:axioms}}\\
+\toprule
+\textbf{Kernel-Verified Theorem} & \textbf{Lean Module} & \textbf{Class} & \textbf{Axiom Footprint} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Kernel-Verified Theorem} & \textbf{Lean Module} & \textbf{Class} & \textbf{Axiom Footprint} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\LeanCoreAxiomTableRows
+\midrule
+\LeanGamesAxiomTableRows
+\end{longtable}
+\end{center}
+
+\paragraph{Trusted Computing Base and Unmechanized Boundaries.}
+\begin{enumerate}[leftmargin=1.8em,itemsep=1.5pt]
+  \item \textbf{Cryptographic assumptions:} IND-CPA of FIPS~203 K-PKE (Module-LWE + SHAKE);
+        classical ROM for $G$ and $\HMAC$ (no mechanized QROM bound); X25519 CDH (tested against
+        RFC~7748, unformalized in Lean); LPN for Ferret COT; classical programmable-ROM stand-alone
+        security for Endemic OT; fixed-key AES CCRH/RTCCR; QuickSilver soundness; and EUF-CMA of
+        ML-DSA-87 and Jorts Everyday80 (whose $80$-bit QROM charging argument is external and below
+        NIST SP~800-208's $192/256$-bit profiles).
+  \item \textbf{Classical external interfaces:} WebPKI server certificates (RSA/ECDSA/Ed25519),
+        optional Intel~TDX ECDSA P-256 quotes (trusting Intel TCB and cloud TDVF), and optional
+        Solana X25519 HPKE pad encryption.
+  \item \textbf{Unmechanized Rust/emitter code:} \nolinkurl{EmitCircuits.lean},
+        \nolinkurl{xorand.rs}, the Rust OT, garbling, QuickSilver, and GGM-DPF drivers,
+        Rust-assembled stages (\nolinkurl{keygen_stage}, \nolinkurl{request_stage},
+        \nolinkurl{aesgcm::request_stage}, \nolinkurl{respcheck::key_block_stage}), and full
+        protocol composition are validated by differential and fault-injection test suites rather
+        than Lean proofs.
+  \item \textbf{Active-adversary caveats:} X25519 shared multiplication uses passive Gilboa
+        multiplication (letting an active peer test one 1-bit ephemeral-slope predicate before
+        server \texttt{Finished} aborts); GTP and Resumption lack peek resistance; $(t, N)$
+        computation requires all $N$ seats online during the handshake; an active deviation during
+        \texttt{ConciseSats0Gram} DPF keygen can test one 1-bit selective-failure predicate on
+        $\mathrm{idx}$ before aborting; and \nolinkurl{SortedBinarySearchQuery} non-membership
+        assumes a sorted committed table (bound in \texttt{query\_spec\_digest}).
+\end{enumerate}
+
+\paragraph{Artifact Availability.}
+Source code, Lean~4 proofs, and circuit pins are archived at
+\url{https://github.com/emberian/pqtlsn} (release \texttt{v0.1.0}, commit \texttt{\PaperCommit},
+MIT OR Apache-2.0) and Zenodo DOI
+\href{https://doi.org/10.5281/zenodo.25151450}{\texttt{10.5281/zenodo.25151450}} (CC-BY-4.0):
+\begin{footnotesize}
+\begin{verbatim}
+cd lean && lake build && ./circuits.sh check
+lake env lean --run ExtractPaperTex.lean ../paper/generated_theorems.tex
+cd ../lean-games && lake exe cache get && lake build
+lake env lean --run ExtractGamesTex.lean ../paper/generated_games_theorems.tex
+./ci/separation.sh
+cargo +nightly-2026-06-21 test --manifest-path sol/Cargo.toml -p pqtlsn-attest --release
+cargo +nightly-2026-06-21 test --release -p pqtlsn-mpc --lib gram::tests -- --test-threads=1
+cargo +nightly-2026-06-21 test --release -p pqtlsn-mpc --features fault-injection \
+  --test asymmetric --test resumption --test quorum -- --nocapture --test-threads=1
+cargo +nightly-2026-06-21 build --release -p pqtlsn-cli
+./target/release/pqtlsn notarize https://www.google.com/ --group pure --suite chacha20 \
+  --engine asymmetric --disclose --report -o r.pqtlsn
+./target/release/pqtlsn verify r.pqtlsn --unpinned --json
+\end{verbatim}
+\end{footnotesize}
+
+{\footnotesize
+\begin{thebibliography}{29}
+\setlength{\itemsep}{0.6pt}
+\setlength{\parskip}{0pt}
+
+\bibitem{CeliEtAl2025DiStefano}
+S.~Celi, A.~Davidson, H.~Faz-Hern\'andez, M.~Kobeissi, C.~A. Wood, and M.~Zaveri.
+\newblock DiStefano: Realizing privacy-preserving TLS commitments.
+\newblock In \emph{NDSS~2025}, 2025 (ePrint~2023/1063).
+
+\bibitem{ChenEtAl2026}
+J.~Chen, B.~Zhou, R.~Chen, H.~Jiang, Y.~Wang, X.~Huang, Y.~Zhao, and M.~Yung.
+\newblock Post-quantum TLS~1.3 handshake from CPA-secure KEMs with tighter reductions.
+\newblock In \emph{EUROCRYPT~2026}, 2026 (ePrint~2025/1748).
+
+\bibitem{CoronEtAl2022}
+J.-S. Coron, F.~G\'erard, S.~Montoya, and R.~Zeitoun.
+\newblock High-order table-based conversion algorithms and masking lattice-based encryption.
+\newblock \emph{IACR TCHES}, 2022(2):1--40, 2022 (ePrint~2021/1314).
+
+\bibitem{FIPS203}
+National Institute of Standards and Technology (NIST).
+\newblock Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM).
+\newblock \emph{FIPS PUB 203}, August 2024.
+
+\bibitem{GHP2018}
+F.~Giacon, F.~Heuer, and B.~Poettering.
+\newblock KEM combiners.
+\newblock In \emph{PKC~2018}, LNCS~10769, pp.~190--218. Springer, 2018.
+
+\bibitem{GoyalSahaYang2026}
+V.~Goyal, S.~Saha, and Y.~Yang.
+\newblock Concise garbled RAM.
+\newblock Cryptology ePrint Archive, Paper 2026/3133, 2026.
+
+\bibitem{GuEtAl2025PicoGRAM}
+T.~Gu, A.~Tinoco, S.~H.~G. Rajan, and E.~Shi.
+\newblock PicoGRAM: Practical garbled RAM from decisional Diffie--Hellman.
+\newblock Cryptology ePrint Archive, Paper 2025/1479, 2025.
+
+\bibitem{GKWY2020}
+C.~Guo, J.~Katz, X.~Wang, and Y.~Yu.
+\newblock Efficient and secure multiparty computation from fixed-key block ciphers.
+\newblock In \emph{IEEE S\&P~2020}, pp.~825--841, 2020.
+
+\bibitem{HeathKolesnikovOstrovsky2022}
+D.~Heath, V.~Kolesnikov, and R.~Ostrovsky.
+\newblock EpiGRAM: Practical garbled RAM.
+\newblock In \emph{EUROCRYPT~2022}, LNCS~13275, pp.~3--33. Springer, 2022 (Best Paper).
+
+\bibitem{HeathKolesnikovOstrovsky2023TriGRAM}
+D.~Heath, V.~Kolesnikov, and R.~Ostrovsky.
+\newblock Tri-state circuits: A circuit model that captures RAM.
+\newblock In \emph{CRYPTO~2023}, 2023 (ePrint~2023/455; ECCC TR23-095).
+
+\bibitem{HKE2012}
+Y.~Huang, J.~Katz, and D.~Evans.
+\newblock Quid-Pro-Quo-tocols: Strengthening semi-honest protocols with dual execution.
+\newblock In \emph{IEEE S\&P~2012}, pp.~272--284, 2012.
+
+\bibitem{HDV2022}
+L.~Huguenin-Dumittan and S.~Vaudenay.
+\newblock Classical IND-CPA security and post-quantum IND-1CCA security of KEMs in TLS~1.3.
+\newblock In \emph{EUROCRYPT~2022}, LNCS~13277, pp.~73--103. Springer, 2022 (ePrint~2021/844).
+
+\bibitem{JMZ2023}
+H.~Jiang, Z.~Ma, and Z.~Zhang.
+\newblock Post-quantum security of KEMs with a single decapsulation query.
+\newblock In \emph{ASIACRYPT~2023}, 2023 (ePrint~2023/007).
+
+\bibitem{KRRW2018}
+J.~Katz, S.~Ranellucci, M.~Rosulek, and X.~Wang.
+\newblock Optimizing authenticated garbling for faster secure two-party computation.
+\newblock In \emph{CRYPTO~2018}, LNCS~10993, pp.~365--391. Springer, 2018 (ePrint~2018/578).
+
+\bibitem{LittleRocheVaria2026}
+R.~Little, D.~S. Roche, and M.~Varia.
+\newblock Ticket to Hide: Private, practical proofs of provenance for TLS.
+\newblock Cryptology ePrint Archive, Paper 2026/540, 2026.
+
+\bibitem{LiuLiuLuoHeath2026}
+C.~Liu, L.~Liu, N.~Luo, and D.~Heath.
+\newblock Improved garbled RAM via garbled merge.
+\newblock Cryptology ePrint Archive, Paper 2026/761, 2026.
+
+\bibitem{LuoEtAl2025Proxying}
+Z.~Luo, Y.~Jia, Y.~Shen, and A.~Kate.
+\newblock Proxying is enough: Security of proxying in TLS oracles and AEAD context unforgeability.
+\newblock In \emph{AFT~2025}, 2025 (ePrint~2024/733).
+
+\bibitem{MasnyRindal2019}
+D.~Masny and P.~Rindal.
+\newblock Endemic oblivious transfer.
+\newblock In \emph{ACM CCS~2019}, pp.~309--326, 2019 (ePrint~2019/706).
+
+\bibitem{MRR2021}
+I.~McQuoid, M.~Rosulek, and L.~Roy.
+\newblock Batching base oblivious transfers.
+\newblock In \emph{ASIACRYPT~2021}, LNCS~13092, pp.~281--310. Springer, 2021 (ePrint~2021/682).
+
+\bibitem{RFC10024}
+D.~Stebila, S.~Fluhrer, and S.~Gueron.
+\newblock Hybrid key exchange in TLS~1.3 (\texttt{X25519MLKEM768}).
+\newblock IETF RFC~9954 / RFC~10024, 2026.
+
+\bibitem{RosulekRoy2021}
+M.~Rosulek and L.~Roy.
+\newblock Three halves make a whole? Beating the half-gates lower bound for garbled circuits.
+\newblock In \emph{CRYPTO~2021}, LNCS~12825, pp.~94--124. Springer, 2021 (ePrint~2021/749).
+
+\bibitem{TaLiuChauWang2026}
+T.-A. Ta, D.~Liu, S.~C.-K. Chau, and J.~Wang.
+\newblock Threshold key encapsulation mechanisms via MPC: ML-KEM compatibility and optimisation.
+\newblock Cryptology ePrint Archive, Paper 2026/2220, 2026.
+
+\bibitem{TLSNotary2014}
+TLSNotary Project.
+\newblock TLSNotary: A mechanism for independently audited HTTPS sessions, 2014--2026.
+\newblock \url{https://tlsnotary.org}.
+
+\bibitem{XieEtAl2024GTP}
+X.~Xie, K.~Yang, X.~Wang, and Y.~Yu.
+\newblock Lightweight authentication of web data via garble-then-prove.
+\newblock In \emph{USENIX Security~2024}, 2024 (ePrint~2023/964).
+
+\bibitem{YangEtAl2021QuickSilver}
+K.~Yang, P.~Sarkar, C.~Weng, and X.~Wang.
+\newblock QuickSilver: Efficient and affordable zero-knowledge proofs for circuits and polynomials over any field.
+\newblock In \emph{ACM CCS~2021}, pp.~2986--3001, 2021 (ePrint~2021/076).
+
+\bibitem{YWZ2020}
+K.~Yang, X.~Wang, and J.~Zhang.
+\newblock More efficient MPC from improved triple generation and authenticated garbling.
+\newblock In \emph{ACM CCS~2020}, pp.~1627--1646, 2020 (ePrint~2019/1104).
+
+\bibitem{YangEtAl2020Ferret}
+K.~Yang, C.~Weng, X.~Lan, J.~Zhang, and X.~Wang.
+\newblock Ferret: Fast extension for correlated OT with small communication.
+\newblock In \emph{ACM CCS~2020}, pp.~1607--1626, 2020 (ePrint~2020/924).
+
+\bibitem{ZhangEtAl2020DECO}
+F.~Zhang, D.~Maram, H.~Malvai, S.~Goldfeder, and A.~Juels.
+\newblock DECO: Liberating web data using decentralized oracles for TLS.
+\newblock In \emph{ACM CCS~2020}, pp.~1919--1938, 2020 (arXiv:1909.00938).
+
+\bibitem{ZJZ2024}
+B.~Zhou, H.~Jiang, and Y.~Zhao.
+\newblock Are CPA-secure KEMs sufficient for post-quantum TLS~1.3?
+\newblock In \emph{ASIACRYPT~2024}, 2024 (ePrint~2024/1360).
+
+\end{thebibliography}
+}
+
+\end{document}

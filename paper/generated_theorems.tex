@@ -1,0 +1,688 @@
+% AUTO-GENERATED FROM COMPILED .olean FILES BY lean/ExtractPaperTex.lean -- DO NOT EDIT BY HAND.
+% Statements, defining modules (env.getModuleFor?), and axiom sets (Lean.collectAxioms) are kernel-derived;
+% [Mechanized] / [Mechanized-Def] class tags are labelled by hand.
+
+\newcommand{\LeanThmOneShot}{\begin{leanbox}
+--\ [Mechanized]\ OneShotKeyShare.lean\\
+theorem\ at\_most\_one\_answer\ :\\
+\ \ \ensuremath{\forall}\ \{Key\ A\ :\ Type\}\ (answer\ :\ Key\ \ensuremath{\to}\ A)\ (st\ :\ OneShot\ Key)\\
+\ \ \ \ (oks\ :\ List\ Bool),\\
+\ \ \ \ answered\ (OneShot.run\ answer\ st\ oks)\ \ensuremath{\le}\\
+\ \ \ \ \ \ 1
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundSix}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded\_six\ :\\
+\ \ \ensuremath{\forall}\ (w\ensuremath{_1}\ w\ensuremath{_2}\ :\ Nat),\\
+\ \ \ \ w\ensuremath{_1}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ w\ensuremath{_2}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Clear\ 208\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ (RoundedOne\ 6\ w\ensuremath{_1}\ w\ensuremath{_2}\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ \ \ \ \ \ \ \ SpecOne\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundSeven}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded\_seven\ :\\
+\ \ \ensuremath{\forall}\ (w\ensuremath{_1}\ w\ensuremath{_2}\ :\ Nat),\\
+\ \ \ \ w\ensuremath{_1}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ w\ensuremath{_2}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Clear\ 104\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ (RoundedOne\ 7\ w\ensuremath{_1}\ w\ensuremath{_2}\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ \ \ \ \ \ \ \ SpecOne\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundThreeSix}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded3\_k6\ :\\
+\ \ \ensuremath{\forall}\ (a\ b\ c\ :\ Nat),\\
+\ \ \ \ a\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ b\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ c\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ Clear\ 312\ ((a\ +\ b\ +\ c)\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (RoundedOneN\ 6\ [a,\ b,\ c]\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ SpecOne\ ((a\ +\ b\ +\ c)\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundFourSeven}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded4\_k7\ :\\
+\ \ \ensuremath{\forall}\ (a\ b\ c\ d\ :\ Nat),\\
+\ \ \ \ a\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ b\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ c\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ d\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ Clear\ 208\ ((a\ +\ b\ +\ c\ +\ d)\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (RoundedOneN\ 7\ [a,\ b,\ c,\ d]\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SpecOne\ ((a\ +\ b\ +\ c\ +\ d)\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundFiveSeven}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded5\_k7\ :\\
+\ \ \ensuremath{\forall}\ (a\ b\ c\ d\ e\ :\ Nat),\\
+\ \ \ \ a\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ b\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ c\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ d\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ e\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Clear\ 260\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((a\ +\ b\ +\ c\ +\ d\ +\ e)\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (RoundedOneN\ 7\ [a,\ b,\ c,\ d,\ e]\ \ensuremath{\leftrightarrow}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ SpecOne\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((a\ +\ b\ +\ c\ +\ d\ +\ e)\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundSixTight}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded\_six\_tight\ :\\
+\ \ (2679\ +\ 3095)\ \%\ q\ =\ 2445\ \ensuremath{\land}\\
+\ \ \ \ Clear\ 207\ 2445\ \ensuremath{\land}\\
+\ \ \ \ \ \ SpecOne\ 2445\ \ensuremath{\land}\ \ensuremath{\neg}RoundedOne\ 6\ 2679\ 3095
+\end{leanbox}}
+
+\newcommand{\LeanThmRoundSevenTight}{\begin{leanbox}
+--\ [Mechanized]\ LocalRounding.lean\\
+theorem\ rounded\_seven\_tight\ :\\
+\ \ (2484\ +\ 3316)\ \%\ q\ =\ 2471\ \ensuremath{\land}\\
+\ \ \ \ Clear\ 103\ 2471\ \ensuremath{\land}\\
+\ \ \ \ \ \ SpecOne\ 2471\ \ensuremath{\land}\ \ensuremath{\neg}RoundedOne\ 7\ 2484\ 3316
+\end{leanbox}}
+
+\newcommand{\LeanThmDecodeTwo}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Decode.lean\\
+theorem\ decode\_n2\_k6\ :\\
+\ \ \ensuremath{\forall}\ (w\ensuremath{_1}\ w\ensuremath{_2}\ :\ Nat),\\
+\ \ \ \ w\ensuremath{_1}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ w\ensuremath{_2}\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Clear\ 208\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ decodeBit\ 4\ 1\ [w\ensuremath{_1},\ w\ensuremath{_2}]\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ decide\ (SpecOne\ ((w\ensuremath{_1}\ +\ w\ensuremath{_2})\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmDecodeFive}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Decode.lean\\
+theorem\ decode\_n5\_k7\ :\\
+\ \ \ensuremath{\forall}\ (a\ b\ c\ d\ e\ :\ Nat),\\
+\ \ \ \ a\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ b\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ c\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ d\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ e\ \ensuremath{<}\ q\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Clear\ 260\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((a\ +\ b\ +\ c\ +\ d\ +\ e)\ \%\ q)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ decodeBit\ 5\ 4\ [a,\ b,\ c,\ d,\ e]\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ decide\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (SpecOne\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((a\ +\ b\ +\ c\ +\ d\ +\ e)\ \%\ q))
+\end{leanbox}}
+
+\newcommand{\LeanThmHandshakeEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Handshake.lean\\
+theorem\ handshake\_eval\ :\\
+\ \ \ensuremath{\forall}\ (k\ n\ :\ Nat)\ (rs\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\ (ekh\ hh\ :\ List\ UInt8),\\
+\ \ \ \ ekh.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ hh.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 96\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hsProg\ k\ n).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (hsInput\ k\ n\ rs\ ekh\ hh))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hsProg\ k\ n).outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hsSpec\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (msgOf\ k\ n\ rs)\ ekh\ hh).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmHybridEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Hybrid.lean\\
+theorem\ hybrid\_eval\ :\\
+\ \ \ensuremath{\forall}\ (k\ n\ :\ Nat)\ (rs\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat)\ (us\ :\ Nat\ \ensuremath{\to}\ Nat),\\
+\ \ \ \ (\ensuremath{\forall}\ (p\ :\ Nat),\ p\ \ensuremath{\le}\ n\ \ensuremath{\to}\ us\ p\ \ensuremath{<}\ PqTlsn.Circuit.Arith.p25519)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (ekh\ hh\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ ekh.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ hh.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 96\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hybridProg\ k\ n).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (hybridInput\ k\ n\ rs\ ekh\ hh\ us))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hybridProg\ k\ n).outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hybridSpec\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (msgOf\ k\ n\ rs)\ ekh\ hh\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (psum\ us\ (n\ +\ 1)\ \%\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ PqTlsn.Circuit.Arith.p25519)).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmAppStageEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/AppStage.lean\\
+theorem\ appStage\_eval\ :\\
+\ \ \ensuremath{\forall}\ (kl\ :\ Nat),\\
+\ \ \ \ kl\ \ensuremath{\le}\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (ms\ hh\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ ms.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ hh.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 108\ +\ kl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((appStageProg\ kl).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ (ms\ ++\ hh)))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((appStageProg\ kl).outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (8\ *\ i\ +\ b)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((appStageSpec\ kl\ ms\ hh).getD\ i\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmSatsCommitEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/AppStage.lean\\
+theorem\ satsCommit\_eval\ :\\
+\ \ \ensuremath{\forall}\ (S\ :\ List\ UInt8),\\
+\ \ \ \ S.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (satsCommitProg.eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ S))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (satsCommitProg.outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((PqTlsn.Spec.Keccak.keccak256\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (satsDomain\ ++\ S)).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmMaskEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Release.lean\\
+theorem\ mask\_eval\ :\\
+\ \ \ensuremath{\forall}\ (hl\ :\ Nat)\ (S\ P\ :\ List\ UInt8),\\
+\ \ \ \ S.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ P.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((maskProg\ hl).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ (S\ ++\ P)))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((maskProg\ hl).outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (S.getD\ i\ 0\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ P.getD\ i\ 0).toBitVec.getLsbD\ b
+\end{leanbox}}
+
+\newcommand{\LeanThmReleaseEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Release.lean\\
+theorem\ release\_eval\ :\\
+\ \ \ensuremath{\forall}\ (hl\ :\ Nat)\ (S\ P\ C\ :\ List\ UInt8),\\
+\ \ \ \ S.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ P.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ C.length\ =\ coeffs\ *\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ points\ *\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((releaseProg\ hl).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ (S\ ++\ P\ ++\ C)))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((releaseProg\ hl).outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((releaseSpec\ hl\ S\ P\ C).getD\ i\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmPadCommitEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Release.lean\\
+theorem\ padCommit\_eval\ :\\
+\ \ \ensuremath{\forall}\ (hl\ :\ Nat),\\
+\ \ \ \ hl\ \ensuremath{\le}\ 92\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (P\ salt\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ P.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ salt.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((padCommitProg\ hl).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ (P\ ++\ salt)))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((padCommitProg\ hl).outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (8\ *\ i\ +\ b)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((PqTlsn.Spec.Keccak.keccak256\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (padDomain\ ++\ P\ ++\ salt)).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmMaskedCommitEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Release.lean\\
+theorem\ maskedCommit\_eval\ :\\
+\ \ \ensuremath{\forall}\ (hl\ :\ Nat),\\
+\ \ \ \ hl\ \ensuremath{\le}\ 121\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (M\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ M.length\ =\ hl\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((maskedCommitProg\ hl).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ M))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((maskedCommitProg\ hl).outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (8\ *\ i\ +\ b)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((PqTlsn.Spec.Keccak.keccak256\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (maskedDomain\ ++\ M)).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmResumpOuter}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Resumption.lean\\
+theorem\ outer\_eval\ :\\
+\ \ \ensuremath{\forall}\ (k\ m\ensuremath{_1}\ m\ensuremath{_2}\ :\ List\ UInt8),\\
+\ \ \ \ k.length\ \ensuremath{\le}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ have\ bs\ :=\\
+\ \ \ \ \ \ \ \ chainBytes\ k\ 92\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ sha256\ (padBlock\ k\ 54\ ++\ m\ensuremath{_1})\ ++\\
+\ \ \ \ \ \ \ \ \ \ sha256\ (padBlock\ k\ 54\ ++\ m\ensuremath{_2});\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (outerProg.eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ bs))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (outerProg.outputs.getD\ (8\ *\ i\ +\ b)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((hmac\ k\ m\ensuremath{_1}\ ++\ hmac\ k\ m\ensuremath{_2}).getD\ i\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmResumpInner}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/Resumption.lean\\
+theorem\ inner\_eval\ :\\
+\ \ \ensuremath{\forall}\ (k\ h\ :\ List\ UInt8)\ (l\ensuremath{_1}\ l\ensuremath{_2}\ :\ String),\\
+\ \ \ \ k.length\ \ensuremath{\le}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ h.length\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ have\ bs\ :=\ chainBytes\ k\ 54\ ++\ h;\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 64\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((innerProg\ l\ensuremath{_1}\ l\ensuremath{_2}).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesInput\ bs))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((innerProg\ l\ensuremath{_1}\ l\ensuremath{_2}).outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (8\ *\ i\ +\ b)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((sha256\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (padBlock\ k\ 54\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (hkdfLabel\ 32\ l\ensuremath{_1}.toUTF8.toList\ h\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ [1]))\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ sha256\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (padBlock\ k\ 54\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (hkdfLabel\ 32\ l\ensuremath{_2}.toUTF8.toList\ h\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ [1]))).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ 0).toBitVec.getLsbD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b
+\end{leanbox}}
+
+\newcommand{\LeanThmReqTagEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/RequestTag.lean\\
+theorem\ reqTag\_eval\ :\\
+\ \ \ensuremath{\forall}\ (n\ :\ Nat)\ (x\ :\ Nat\ \ensuremath{\to}\ Bool)\ (F\ :\ Nat\ \ensuremath{\to}\ Nat\ \ensuremath{\to}\ Nat),\\
+\ \ \ \ (\ensuremath{\forall}\ (i\ f\ :\ Nat),\ F\ i\ f\ \ensuremath{<}\ 2\ \textasciicircum{}\ 130)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (r\ s\ l1\ l2\ :\ Nat),\\
+\ \ \ \ \ \ \ \ r\ \ensuremath{<}\ 2\ \textasciicircum{}\ 130\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ l1\ \ensuremath{<}\ 2\ \textasciicircum{}\ 130\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ l2\ \ensuremath{<}\ 2\ \textasciicircum{}\ 130\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (j\ :\ Nat),\ j\ \ensuremath{<}\ 130\ \ensuremath{\to}\ x\ j\ =\ r.testBit\ j)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (j\ :\ Nat),\ j\ \ensuremath{<}\ 128\ \ensuremath{\to}\ x\ (130\ +\ j)\ =\ s.testBit\ j)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (j\ :\ Nat),\ j\ \ensuremath{<}\ 130\ \ensuremath{\to}\ x\ (258\ +\ j)\ =\ l1.testBit\ j)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (j\ :\ Nat),\ j\ \ensuremath{<}\ 130\ \ensuremath{\to}\ x\ (388\ +\ j)\ =\ l2.testBit\ j)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ n\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (f\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ f\ \ensuremath{<}\ 5\ +\ n\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (j\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ j\ \ensuremath{<}\ 130\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ x\ (fld\ n\ i\ f\ +\ j)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (F\ i\ f).testBit\ j)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((reqProg\ n).eval\ x)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((reqProg\ n).outputs.getD\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ reqPass\ n\ F\ r\ l1\ l2\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 128\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((reqProg\ n).eval\ x)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((reqProg\ n).outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (1\ +\ i)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (reqPass\ n\ F\ r\ l1\ l2\ \&\&\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (reqTag\ n\ F\ s).testBit\ i)
+\end{leanbox}}
+
+\newcommand{\LeanThmRespRecordEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/RespCheck.lean\\
+theorem\ respRecord\_eval\ :\\
+\ \ \ensuremath{\forall}\ (x\ :\ Nat\ \ensuremath{\to}\ Bool)\ (VAp\ VAs\ VBp\ VBs\ Vaccp\ Vaccs\ Vr\ Vs\ VT\ VL1\ VL2\ :\ Nat),\\
+\ \ \ \ Holds\ x\ 0\ 130\ VAp\ \ensuremath{\to}\\
+\ \ \ \ \ \ Holds\ x\ 130\ 130\ VAs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ Holds\ x\ 260\ 130\ VBp\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ Holds\ x\ 390\ 130\ VBs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 520\ 130\ Vaccp\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 650\ 130\ Vaccs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 780\ 130\ Vr\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 910\ 128\ Vs\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 1038\ 128\ VT\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 1166\ 130\ VL1\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Holds\ x\ 1296\ 130\ VL2\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recordCircuit.eval\ x)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recordCircuit.outputs.getD\ 0\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ recordOk\ VAp\ VAs\ VBp\ VBs\ Vaccp\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Vaccs\ Vr\ Vs\ VT\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 130\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recordCircuit.eval\ x)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recordCircuit.outputs.getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (1\ +\ i)\ (Lin.const\ false))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (zSpec\ VAs\ VBs\ Vaccs\ VL1\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ VL2).testBit\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i
+\end{leanbox}}
+
+\newcommand{\LeanThmGcmRecordEval}{\begin{leanbox}
+--\ [Mechanized]\ Circuit/GcmCheck.lean\\
+theorem\ gcm\_record\_eval\ :\\
+\ \ \ensuremath{\forall}\ (K\ G\ :\ Nat),\\
+\ \ \ \ 2\ \ensuremath{\le}\ K\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (key\ iv\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ iv.length\ =\ 12\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (seq\ :\ Nat)\ (hdr\ ct\ tg\ :\ List\ UInt8),\\
+\ \ \ \ \ \ \ \ \ \ \ \ hdr.length\ =\ 5\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ 0\ \ensuremath{<}\ ct.length\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ct.length\ \ensuremath{<}\ 2\ \textasciicircum{}\ 20\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ +\ (ct.length\ +\ 15)\ /\ 16\ \ensuremath{\le}\ K\ *\ G\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ tg.length\ =\ 16\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ have\ out\ :=\ fun\ k\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ Lin.val\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recordProg\ K\ G).eval\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recordInput\ K\ G\ key\ iv\ seq\ hdr\ ct\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ tg))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recordProg\ K\ G).outputs.getD\ k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Lin.const\ false));\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ out\ 0\ =\ recPass\ key\ iv\ seq\ hdr\ ct\ tg\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (b\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b\ \ensuremath{<}\ 8\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ out\ (1\ +\ b)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ recPass\ key\ iv\ seq\ hdr\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ct\ tg\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ true\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (ct.length\ -\ 1)\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\ 0).testBit\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ b)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (i\ :\ Nat),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i\ \ensuremath{<}\ 16\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ out\ (9\ +\ i)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (if\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ recPass\ key\ iv\ seq\ hdr\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ct\ tg\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ true\ then\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ recAlert\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recPt\ key\ iv\ seq\ ct)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ct.length\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ else\ 0).testBit\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ i)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ out\ 25\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (recPass\ key\ iv\ seq\ hdr\ ct\ tg\ \&\&\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (decide\ (ct.length\ =\ 6)\ \&\&\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ keyUpdateInner\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 0\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 1\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 3\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 4\ 0).toNat\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((recPt\ key\ iv\ seq\ ct).getD\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 5\ 0).toNat))
+\end{leanbox}}
+
+\newcommand{\LeanThmGramSatsZeroExp}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ sats0\_chacha\_share\_is\_concise\_gram\_encoding\ :\\
+\ \ \ensuremath{\forall}\ (mPlain\ cTls\ kP\ kN\ :\ BitVec\ 64),\\
+\ \ \ \ cTls\ =\ mPlain\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ (kP\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kN)\ \ensuremath{\to}\ cTls\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kP\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kN\ =\ mPlain
+\end{leanbox}}
+
+\newcommand{\LeanThmGramUnmask}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ concise\_table\_unmask\_eq\ :\\
+\ \ \ensuremath{\forall}\ \{N\ :\ Nat\}\ (mPlain\ mP\ kN\ fP\ fN\ :\ Fin\ N\ \ensuremath{\to}\ BitVec\ 64),\\
+\ \ \ \ (\ensuremath{\forall}\ (i\ :\ Fin\ N),\ mP\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kN\ i\ =\ mPlain\ i)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (i\ :\ Fin\ N),\ mP\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ fP\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ (kN\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ fN\ i)\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ fP\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ fN\ i\ =\ mPlain\ i
+\end{leanbox}}
+
+\newcommand{\LeanThmGramDpfInner}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ dpf\_inner\_product\_eq\_table\ :\\
+\ \ \ensuremath{\forall}\ \{N\ :\ Nat\}\ (table\ :\ Fin\ N\ \ensuremath{\to}\ BitVec\ 64)\ (t0\ t1\ :\ Fin\ N\ \ensuremath{\to}\ Bool)\ (idx\ :\ Fin\ N),\\
+\ \ \ \ (\ensuremath{\forall}\ (j\ :\ Fin\ N),\ (t0\ j\ \textasciicircum{}\textasciicircum{}\ t1\ j)\ =\ decide\ (j\ =\ idx))\ \ensuremath{\to}\\
+\ \ \ \ \ \ xorList\\
+\ \ \ \ \ \ \ \ \ \ \ \ (List.map\ (fun\ j\ \ensuremath{\mapsto}\ if\ t0\ j\ =\ true\ then\ table\ j\ else\ 0)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.finRange\ N))\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\\
+\ \ \ \ \ \ \ \ \ \ xorList\\
+\ \ \ \ \ \ \ \ \ \ \ \ (List.map\ (fun\ j\ \ensuremath{\mapsto}\ if\ t1\ j\ =\ true\ then\ table\ j\ else\ 0)\ (List.finRange\ N))\ =\\
+\ \ \ \ \ \ \ \ table\ idx
+\end{leanbox}}
+
+\newcommand{\LeanThmGramOverlayCorrect}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ concise\_gram\_overlay\_read\_write\_correct\ :\\
+\ \ \ensuremath{\forall}\ \{N\ :\ Nat\}\ \{S\ :\ Type\}\ (prog\ :\ AdaptiveProgram\ N\ S)\ (Q\ :\ Nat)\\
+\ \ \ \ (st0\ :\ S)\ (mPlain\ cTls\ kP\ kN\ :\ Fin\ N\ \ensuremath{\to}\ BitVec\ 64),\\
+\ \ \ \ (\ensuremath{\forall}\ (i\ :\ Fin\ N),\ cTls\ i\ =\ mPlain\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ (kP\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kN\ i))\ \ensuremath{\to}\\
+\ \ \ \ \ \ have\ g0\ :=\ \{\ mP\ :=\ fun\ i\ \ensuremath{\mapsto}\ cTls\ i\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\ kP\ i,\ kN\ :=\ kN,\ overlay\ :=\ []\ \};\\
+\ \ \ \ \ \ match\ ConciseGramState.run\ prog\ Q\ g0\ st0\ with\\
+\ \ \ \ \ \ |\ (gF,\ stG,\ trG)\ =\ensuremath{>}\\
+\ \ \ \ \ \ \ \ match\ IdealRam.run\ prog\ Q\ mPlain\ st0\ with\\
+\ \ \ \ \ \ \ \ |\ (memF,\ stI,\ trI)\ =\ensuremath{>}\\
+\ \ \ \ \ \ \ \ \ \ RamEquiv\ gF\ memF\ \ensuremath{\land}\ stG\ =\ stI\ \ensuremath{\land}\ trG\ =\ trI
+\end{leanbox}}
+
+\newcommand{\LeanThmGramDedup}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ sorted\_overlay\_dedup\_preserves\_lookup\ :\\
+\ \ \ensuremath{\forall}\ \{N\ :\ Nat\}\ (l\ :\ List\ (SortedOverlayEntry\ N)),\\
+\ \ \ \ AddrContiguous\ l\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (target\ :\ Fin\ N),\\
+\ \ \ \ \ \ \ \ runLookup\ target\\
+\ \ \ \ \ \ \ \ \ \ \ \ (dedupRun\ l)\ =\\
+\ \ \ \ \ \ \ \ \ \ runLookup\ target\ l
+\end{leanbox}}
+
+\newcommand{\LeanThmGramOverlayRefine}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ epochOverlayLookup\_eq\_overlayLookup\ :\\
+\ \ \ensuremath{\forall}\ \{N\ :\ Nat\}\ (log\ :\ List\ (EpochEntry\ N))\\
+\ \ \ \ (levels\ :\ List\ (List\ (EpochEntry\ N))),\\
+\ \ \ \ StrictlyDescEpochs\ log\ \ensuremath{\to}\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (e\ :\ EpochEntry\ N),\\
+\ \ \ \ \ \ \ \ \ \ e\ \ensuremath{\in}\ levels.flatten\ \ensuremath{\to}\ e.valid\ =\ true\ \ensuremath{\to}\ e\ \ensuremath{\in}\ log)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (e\ :\ EpochEntry\ N),\\
+\ \ \ \ \ \ \ \ \ \ \ \ e\ \ensuremath{\in}\ log\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ e.valid\ =\ true\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (x\ :\ EpochEntry\ N),\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ x\ \ensuremath{\in}\ log\ \ensuremath{\to}\ x.valid\ =\ true\ \ensuremath{\to}\ x.addr\ =\ e.addr\ \ensuremath{\to}\ x.epoch\ \ensuremath{\le}\ e.epoch)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ e\ \ensuremath{\in}\ levels.flatten)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (target\ :\ Fin\ N),\\
+\ \ \ \ \ \ \ \ \ \ \ \ epochOverlayLookup\ target\ levels\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ overlayLookup\ target\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ (fun\ e\ \ensuremath{\mapsto}\ (e.valid,\ e.addr,\ e.val))\ log)
+\end{leanbox}}
+
+\newcommand{\LeanThmTriFreeXor}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ trigram\_free\_xor\_invariant\ :\\
+\ \ \ensuremath{\forall}\ \{lam\ :\ Nat\}\ (deltaG\ deltaE\ :\ BitVec\ lam)\\
+\ \ \ \ (g1\ e1\ g2\ e2\ :\ TriShare\ lam)\ (x\ y\ :\ Bool),\\
+\ \ \ \ TriInv\ deltaG\ deltaE\ g1\ e1\ x\ \ensuremath{\to}\\
+\ \ \ \ \ \ TriInv\ deltaG\ deltaE\ g2\ e2\ y\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ TriInv\ deltaG\ deltaE\ (g1.xor\ g2)\ (e1.xor\ e2)\ (x\ \textasciicircum{}\textasciicircum{}\ y)
+\end{leanbox}}
+
+\newcommand{\LeanThmTriBufJoin}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ trigram\_buffer\_join\_invariant\ :\\
+\ \ \ensuremath{\forall}\ \{lam\ :\ Nat\}\ (deltaG\ deltaE\ :\ BitVec\ lam)\\
+\ \ \ \ (gL\ eL\ gR\ eR\ padL\ padR\ :\ TriShare\ lam)\ (xL\ xR\ sel\ :\ Bool),\\
+\ \ \ \ TriInv\ deltaG\ deltaE\ gL\ eL\ xL\ \ensuremath{\to}\\
+\ \ \ \ \ \ TriInv\ deltaG\ deltaE\ gR\ eR\ xR\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ have\ outG\ :=\ padL.xor\ gL;\\
+\ \ \ \ \ \ \ \ have\ corr\ :=\ (padL.xor\ gL).xor\ (padR.xor\ gR);\\
+\ \ \ \ \ \ \ \ have\ outE\ :=\ if\ sel\ =\ true\ then\ padL.xor\ eL\ else\ (padR.xor\ eR).xor\ corr;\\
+\ \ \ \ \ \ \ \ TriInv\ deltaG\ deltaE\ outG\ outE\\
+\ \ \ \ \ \ \ \ \ \ (if\ sel\ =\ true\ then\ xL\ else\ xR)
+\end{leanbox}}
+
+\newcommand{\LeanThmTriAndId}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ trigram\_and\_identity\ :\\
+\ \ \ensuremath{\forall}\ (x\ y\ a\ b\ :\ Bool),\\
+\ \ \ \ ((x\ \textasciicircum{}\textasciicircum{}\ a)\ \&\&\ y\ \textasciicircum{}\textasciicircum{}\ (y\ \textasciicircum{}\textasciicircum{}\ b)\ \&\&\ a\ \textasciicircum{}\textasciicircum{}\ decide\ ((a\ \&\&\ b)\ =\ (x\ \&\&\ y)))\ =\ true
+\end{leanbox}}
+
+\newcommand{\LeanThmTriMacForgery}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ trigram\_mac\_forgery\_bound\ :\\
+\ \ \ensuremath{\forall}\ (lam\ :\ Nat)\ (x1\ :\ BitVec\ lam)\ (x\ :\ Bool)\ (x1'\ :\ BitVec\ lam),\\
+\ \ \ \ trigramForgeryKeyCount\ lam\ x1\ x\ x1'\ =\ 1
+\end{leanbox}}
+
+\newcommand{\LeanThmGramInitRatio}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ concise\_init\_64x\_smaller\_than\_epigram\ :\\
+\ \ \ensuremath{\forall}\ (M\ :\ Nat),\ 2\ *\ M\ *\ 64\ =\ 128\ *\ M
+\end{leanbox}}
+
+\newcommand{\LeanThmGramSublinear}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ sublinear\_comm\_bound\ :\\
+\ \ \ensuremath{\forall}\ (M\ Q\ logN\ lam\ c\ :\ Nat),\\
+\ \ \ \ M\ \ensuremath{>}\ 0\ \ensuremath{\to}\\
+\ \ \ \ \ \ lam\ \ensuremath{\ge}\ 4\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ c\ *\ Q\ *\ logN\ *\ lam\ \ensuremath{<}\ (lam\ -\ 2)\ *\ M\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ sats0ZeroCopyCommBits\ Q\ logN\ lam\ c\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ conciseGramCommBits\ M\ Q\ logN\ lam\ c\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ conciseGramCommBits\ M\ Q\ logN\ lam\ c\ \ensuremath{<}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ epigramCommBits\ M\ Q\ logN\ lam
+\end{leanbox}}
+
+\newcommand{\LeanThmGramSublinearConcrete}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ sublinear\_comm\_bound\_64k\_q16\ :\\
+\ \ sats0ZeroCopyCommBits\ 16\ 16\ 128\ 128\ \ensuremath{<}\\
+\ \ \ \ \ \ conciseGramCommBits\ (64\ *\ 65536)\ 16\ 16\ 128\ 128\ \ensuremath{\land}\\
+\ \ \ \ conciseGramCommBits\ (64\ *\ 65536)\ 16\ 16\ 128\ 128\ \ensuremath{<}\\
+\ \ \ \ \ \ epigramCommBits\ (64\ *\ 65536)\ 16\ 16\ 128
+\end{leanbox}}
+
+\newcommand{\LeanThmGramCwHiding}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ cw\_open\_hides\_index\_and\_onpath\_seed\ :\\
+\ \ \ensuremath{\forall}\ \{lam\ :\ Nat\}\ (\ensuremath{\alpha}\ :\ Bool)\ (L0\ R0\ :\ BitVec\ lam)\ (tl0\ tr0\ :\ Bool)\\
+\ \ \ \ (v\ :\ GgmLevelView\ lam),\\
+\ \ \ \ \ensuremath{\exists}\ peer,\\
+\ \ \ \ \ \ ggmLevelView\ \ensuremath{\alpha}\ L0\ R0\ tl0\ tr0\ peer\ =\ v\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ensuremath{\forall}\ (peer'\ :\ GgmChildren\ lam),\\
+\ \ \ \ \ \ \ \ \ \ ggmLevelView\ \ensuremath{\alpha}\ L0\ R0\ tl0\ tr0\ peer'\ =\ v\ \ensuremath{\to}\ peer'\ =\ peer
+\end{leanbox}}
+
+\newcommand{\LeanThmGramCwBijection}{\begin{leanbox}
+--\ [Mechanized]\ ConciseGarbledRam.lean\\
+theorem\ cw\_open\_index\_hiding\_bijection\ :\\
+\ \ \ensuremath{\forall}\ \{lam\ :\ Nat\}\ (\ensuremath{\alpha}\ \ensuremath{\alpha}'\ :\ Bool)\ (L0\ R0\ :\ BitVec\ lam)\ (tl0\ tr0\ :\ Bool),\\
+\ \ \ \ \ensuremath{\exists}\ \ensuremath{\sigma}\ \ensuremath{\tau},\\
+\ \ \ \ \ \ (\ensuremath{\forall}\ (p\ :\ GgmChildren\ lam),\ \ensuremath{\tau}\ (\ensuremath{\sigma}\ p)\ =\ p)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ (\ensuremath{\forall}\ (p\ :\ GgmChildren\ lam),\ \ensuremath{\sigma}\ (\ensuremath{\tau}\ p)\ =\ p)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (p\ :\ GgmChildren\ lam),\\
+\ \ \ \ \ \ \ \ \ \ \ \ ggmLevelView\ \ensuremath{\alpha}'\ L0\ R0\ tl0\ tr0\ (\ensuremath{\sigma}\ p)\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ ggmLevelView\ \ensuremath{\alpha}\ L0\ R0\ tl0\ tr0\ p
+\end{leanbox}}
+
+\newcommand{\LeanThmGramCwCorrect}{\begin{leanbox}
+--\ [Mechanized-Def]\ ConciseGarbledRam.lean\\
+theorem\ cw\_open\_corrects\_lose\_child\ :\\
+\ \ \ensuremath{\forall}\ \{lam\ :\ Nat\}\ (\ensuremath{\alpha}\ :\ Bool)\ (L0\ R0\ L1\ R1\ :\ BitVec\ lam)\ (tl0\ tr0\ tl1\ tr1\ :\ Bool),\\
+\ \ \ \ loseSeed\ \ensuremath{\alpha}\ L0\ R0\ \textasciicircum{}\textasciicircum{}\textasciicircum{}\\
+\ \ \ \ \ \ \ \ \ \ loseSeed\ \ensuremath{\alpha}\ L1\ R1\ =\\
+\ \ \ \ \ \ \ \ cwOpen\ \ensuremath{\alpha}\ L0\ R0\ L1\ R1\ \ensuremath{\land}\\
+\ \ \ \ \ \ (tl0\ \textasciicircum{}\textasciicircum{}\ tl1\ \textasciicircum{}\textasciicircum{}\ tcwL\ \ensuremath{\alpha}\ tl0\ tl1)\ =\ !\ensuremath{\alpha}\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ (tr0\ \textasciicircum{}\textasciicircum{}\ tr1\ \textasciicircum{}\textasciicircum{}\ tcwR\ \ensuremath{\alpha}\ tr0\ tr1)\ =\ \ensuremath{\alpha}
+\end{leanbox}}
+
+\newcommand{\LeanCoreAxiomTableRows}{%
+\nolinkurl{at_most_one_answer} & \nolinkurl{OneShotKeyShare.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{rounded_six} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{rounded_seven} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{rounded3_k6} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{rounded4_k7} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{rounded5_k7} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{rounded_six_tight} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{none (constructive)} \\
+\nolinkurl{rounded_seven_tight} & \nolinkurl{LocalRounding.lean} & [Mechanized] & \texttt{none (constructive)} \\
+\nolinkurl{decode_n2_k6} & \nolinkurl{Circuit/Decode.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{decode_n5_k7} & \nolinkurl{Circuit/Decode.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{handshake_eval} & \nolinkurl{Circuit/Handshake.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{hybrid_eval} & \nolinkurl{Circuit/Hybrid.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{appStage_eval} & \nolinkurl{Circuit/AppStage.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{satsCommit_eval} & \nolinkurl{Circuit/AppStage.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{mask_eval} & \nolinkurl{Circuit/Release.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{release_eval} & \nolinkurl{Circuit/Release.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{padCommit_eval} & \nolinkurl{Circuit/Release.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{maskedCommit_eval} & \nolinkurl{Circuit/Release.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{outer_eval} & \nolinkurl{Circuit/Resumption.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{inner_eval} & \nolinkurl{Circuit/Resumption.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{reqTag_eval} & \nolinkurl{Circuit/RequestTag.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{respRecord_eval} & \nolinkurl{Circuit/RespCheck.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{gcm_record_eval} & \nolinkurl{Circuit/GcmCheck.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{sats0_chacha_share_is_concise_gram_encoding} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{concise_table_unmask_eq} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{dpf_inner_product_eq_table} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{concise_gram_overlay_read_write_correct} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{sorted_overlay_dedup_preserves_lookup} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{epochOverlayLookup_eq_overlayLookup} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext} \\
+\nolinkurl{trigram_free_xor_invariant} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{trigram_buffer_join_invariant} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{trigram_and_identity} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{none (constructive)} \\
+\nolinkurl{trigram_mac_forgery_bound} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{concise_init_64x_smaller_than_epigram} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{sublinear_comm_bound} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{sublinear_comm_bound_64k_q16} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+\nolinkurl{cw_open_hides_index_and_onpath_seed} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{cw_open_index_hiding_bijection} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized] & \texttt{propext, Quot.sound} \\
+\nolinkurl{cw_open_corrects_lose_child} & \nolinkurl{ConciseGarbledRam.lean} & [Mechanized-Def] & \texttt{propext, Quot.sound} \\
+}

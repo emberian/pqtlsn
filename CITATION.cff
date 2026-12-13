@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use pqtlsn, its Lean 4 formalizations, or this paper, please cite it as below."
+type: software
+title: "Post-Quantum TLS 1.3 Notarization"
+version: 0.1.0
+commit: c982cd7
+doi: "10.5281/zenodo.25151450"
+date-released: 2026-12-13
+repository-code: "https://github.com/emberian/pqtlsn"
+url: "https://doi.org/10.5281/zenodo.25151450"
+authors:
+  - family-names: Arlynx
+    given-names: Ember
+    email: ember@lunar.town
+    website: https://ember.software
+license: CC-BY-4.0
+license-url: "https://creativecommons.org/licenses/by/4.0/"
+keywords:
+  - post-quantum-cryptography
+  - tls13
+  - tls-notary
+  - ml-kem
+  - fips-203
+  - multi-party-computation
+  - authenticated-garbling
+  - garbled-ram
+  - lean4
+  - formal-verification
+  - intel-tdx

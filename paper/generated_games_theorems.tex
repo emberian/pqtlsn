@@ -1,0 +1,223 @@
+% AUTO-GENERATED FROM COMPILED .olean FILES BY lean-games/ExtractGamesTex.lean -- DO NOT EDIT BY HAND.
+% Statements, defining modules (env.getModuleFor?), and axiom sets (Lean.collectAxioms) are kernel-derived;
+% [Mechanized] class tags are labelled by hand.
+
+\newcommand{\LeanThmIndOneCca}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/Kem.lean\\
+theorem\ ind1cca\_le\_col\ :\\
+\ \ \ensuremath{\forall}\ \{Rk\ Re\ PK\ SK\ M\ C\ T\ K\ \ensuremath{\Omega}\ :\ Type\}\ [inst\ :\ DecidableEq\ M]\ [inst\_1\ :\ DecidableEq\ C]\\
+\ \ \ \ [inst\_2\ :\ DecidableEq\ T]\ [inst\_3\ :\ Inhabited\ K]\\
+\ \ \ \ (P\ :\ Pke\ Rk\ Re\ PK\ SK\ M\ C)\ (tr\ :\ C\ \ensuremath{\to}\ T)\ (qH\ :\ \ensuremath{\mathbb{N}})\ [inst\_4\ :\ Fintype\ Rk]\\
+\ \ \ \ [inst\_5\ :\ Fintype\ Re]\ [inst\_6\ :\ Fintype\ M]\ [inst\_7\ :\ Fintype\ T]\ [inst\_8\ :\ Fintype\ K]\\
+\ \ \ \ [inst\_9\ :\ Fintype\ \ensuremath{\Omega}]\ [Nonempty\ Rk]\ [Nonempty\ Re]\ [Nonempty\ M]\ [Nonempty\ \ensuremath{\Omega}]\\
+\ \ \ \ (A\ :\ CcaAdv\ PK\ C\ M\ T\ K\ \ensuremath{\Omega}),\\
+\ \ \ \ advCca1\ P\ tr\ qH\ A\ \ensuremath{\le}\\
+\ \ \ \ \ \ Pr\ (Col\ P\ tr\ qH\ A)\ +\\
+\ \ \ \ \ \ \ \ (2\ *\ (\ensuremath{\uparrow}qH\ +\ 1)\ *\ advCpa\ P\ (reduction\ qH\ A)\ +\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\uparrow}qH\ *\ (\ensuremath{\uparrow}qH\ +\ 1)\ /\ \ensuremath{\uparrow}(Fintype.card\ M))
+\end{leanbox}}
+
+\newcommand{\LeanThmUnboundAttack}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/Attack.lean\\
+theorem\ unbound\_attack\_advantage\ :\\
+\ \ \ensuremath{\forall}\ \{K\ :\ Type\}\ [inst\ :\ Fintype\ K]\ [inst\_1\ :\ DecidableEq\ K]\ [inst\_2\ :\ Inhabited\ K]\\
+\ \ \ \ (qH\ :\ \ensuremath{\mathbb{N}}),\\
+\ \ \ \ advCca1\ toyPke\ (fun\ x\ \ensuremath{\mapsto}\ ())\ qH\\
+\ \ \ \ \ \ \ \ maulAttack\ =\\
+\ \ \ \ \ \ 1\ /\ 2\ -\ 1\ /\ (2\ *\ \ensuremath{\uparrow}(Fintype.card\ K))
+\end{leanbox}}
+
+\newcommand{\LeanThmBoundAttackFails}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/Attack.lean\\
+theorem\ bound\_attack\_fails\ :\\
+\ \ \ensuremath{\forall}\ \{K\ :\ Type\}\ [inst\ :\ Fintype\ K]\ [inst\_1\ :\ DecidableEq\ K]\ [inst\_2\ :\ Inhabited\ K],\\
+\ \ \ \ advCca1\ toyPke\ id\ 0\ maulAttack\ =\ 0
+\end{leanbox}}
+
+\newcommand{\LeanThmTlsRealSha}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/KeySchedule.lean\\
+theorem\ tls\_real\_bound\_sha256\ :\\
+\ \ \ensuremath{\forall}\ (p\ :\ Params)\ \{Aux\ Zx\ T\ \ensuremath{\Omega}\ :\ Type\}\ [inst\ :\ DecidableEq\ Aux]\\
+\ \ \ \ [inst\_1\ :\ Fintype\ Zx]\ [inst\_2\ :\ DecidableEq\ Zx]\ [inst\_3\ :\ Fintype\ T]\\
+\ \ \ \ [inst\_4\ :\ DecidableEq\ T]\ [inst\_5\ :\ Fintype\ \ensuremath{\Omega}]\ [Nonempty\ \ensuremath{\Omega}]\\
+\ \ \ \ (\ensuremath{\pi}\ :\ KdfParams\ Bytes\ Aux\ Zx\ T\ B32)\\
+\ \ \ \ (qH\ :\ \ensuremath{\mathbb{N}})\\
+\ \ \ \ (A\ :\\
+\ \ \ \ \ \ KAdv\ Bytes\ Bytes\ Aux\\
+\ \ \ \ \ \ \ \ B32\ B32\ Zx\ T\ B32\\
+\ \ \ \ \ \ \ \ B32\ \ensuremath{\Omega}),\\
+\ \ \ \ advTls\ (realPke\ p)\ \ensuremath{\pi}\ qH\ A\ \ensuremath{\le}\\
+\ \ \ \ \ \ 2\ *\ Pr\ (Colk\ (realPke\ p)\ \ensuremath{\pi}\ qH\ A)\ +\\
+\ \ \ \ \ \ \ \ \ \ 4\ *\ (\ensuremath{\uparrow}qH\ +\ 1)\ *\\
+\ \ \ \ \ \ \ \ \ \ \ \ advCpa\ (realPke\ p)\ (kred\ \ensuremath{\pi}\ qH\ A)\ +\\
+\ \ \ \ \ \ \ \ 6\ *\ \ensuremath{\uparrow}qH\ *\ (\ensuremath{\uparrow}qH\ +\ 1)\ /\ 2\ \textasciicircum{}\ 256
+\end{leanbox}}
+
+\newcommand{\LeanThmTlsOpenRealSha}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/KeyScheduleOpen.lean\\
+theorem\ tls\_open\_real\_bound\_sha256\ :\\
+\ \ \ensuremath{\forall}\ (p\ :\ Params)\ \{Aux\ Zx\ T\ \ensuremath{\Omega}\ :\ Type\}\ [inst\ :\ DecidableEq\ Aux]\\
+\ \ \ \ [inst\_1\ :\ Fintype\ Zx]\ [inst\_2\ :\ DecidableEq\ Zx]\ [inst\_3\ :\ Fintype\ T]\\
+\ \ \ \ [inst\_4\ :\ DecidableEq\ T]\ [inst\_5\ :\ Fintype\ \ensuremath{\Omega}]\ [Nonempty\ \ensuremath{\Omega}]\\
+\ \ \ \ (\ensuremath{\pi}\ :\ OParams\ Aux\ Zx\ T\ B32)\ (qH\ :\ \ensuremath{\mathbb{N}})\\
+\ \ \ \ (A\ :\\
+\ \ \ \ \ \ KOAdv\ Bytes\ Bytes\ Aux\\
+\ \ \ \ \ \ \ \ B32\ B32\ Zx\ T\ B32\\
+\ \ \ \ \ \ \ \ B32\ \ensuremath{\Omega}),\\
+\ \ \ \ advOpen\ (realPke\ p)\ \ensuremath{\pi}\ qH\ A\ \ensuremath{\le}\\
+\ \ \ \ \ \ 4\ *\ (\ensuremath{\uparrow}qH\ +\ 2)\ *\\
+\ \ \ \ \ \ \ \ \ \ advCpa\ (realPke\ p)\ (kredO\ \ensuremath{\pi}\ qH\ A)\ +\\
+\ \ \ \ \ \ \ \ 6\ *\ \ensuremath{\uparrow}qH\ *\ (\ensuremath{\uparrow}qH\ +\ 2)\ /\ 2\ \textasciicircum{}\ 256
+\end{leanbox}}
+
+\newcommand{\LeanThmMsRealSha}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/MasterSecret.lean\\
+theorem\ ms\_real\_bound\_sha256\ :\\
+\ \ \ensuremath{\forall}\ (p\ :\ Params)\ \{Aux\ Zx\ T\ \ensuremath{\Omega}\ :\ Type\}\ [inst\ :\ DecidableEq\ Aux]\\
+\ \ \ \ [inst\_1\ :\ Fintype\ Zx]\ [inst\_2\ :\ DecidableEq\ Zx]\ [inst\_3\ :\ Fintype\ T]\\
+\ \ \ \ [inst\_4\ :\ DecidableEq\ T]\ [inst\_5\ :\ Fintype\ \ensuremath{\Omega}]\ [Nonempty\ \ensuremath{\Omega}]\\
+\ \ \ \ (\ensuremath{\pi}\ :\ OParams\ Aux\ Zx\ T\ B32)\\
+\ \ \ \ (zm\ :\ B32\ \ensuremath{\times}\ Zx\ \ensuremath{\oplus}\ T)\ (qH\ :\ \ensuremath{\mathbb{N}})\\
+\ \ \ \ (A\ :\\
+\ \ \ \ \ \ KOAdv\ Bytes\ Bytes\ Aux\\
+\ \ \ \ \ \ \ \ B32\ B32\ Zx\ T\ B32\\
+\ \ \ \ \ \ \ \ B32\ \ensuremath{\Omega}),\\
+\ \ \ \ advMS\ (realPke\ p)\ \ensuremath{\pi}\ zm\ qH\ A\ \ensuremath{\le}\\
+\ \ \ \ \ \ 4\ *\ (\ensuremath{\uparrow}qH\ +\ 3)\ *\\
+\ \ \ \ \ \ \ \ \ \ advCpa\ (realPke\ p)\\
+\ \ \ \ \ \ \ \ \ \ \ \ (kredO\ \ensuremath{\pi}\ (qH\ +\ 1)\ (msRed\ zm\ A))\ +\\
+\ \ \ \ \ \ \ \ (6\ *\ (\ensuremath{\uparrow}qH\ +\ 1)\ *\ (\ensuremath{\uparrow}qH\ +\ 3)\ +\ \ensuremath{\uparrow}qH\ +\ 3)\ /\ 2\ \textasciicircum{}\ 256
+\end{leanbox}}
+
+\newcommand{\LeanThmHybridSkLe}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/Hybrid.lean\\
+theorem\ sk\_le\ :\\
+\ \ \ensuremath{\forall}\ \{Xs\ Pub\ K0\ Zx\ T\ Key\ \ensuremath{\Omega}\ :\ Type\}\ [inst\ :\ DecidableEq\ K0]\ [inst\_1\ :\ DecidableEq\ Zx]\\
+\ \ \ \ [inst\_2\ :\ DecidableEq\ T]\ [inst\_3\ :\ DecidableEq\ Key]\ [inst\_4\ :\ Inhabited\ Key]\\
+\ \ \ \ (sp\ :\ SkParams\ Xs\ Pub\ Zx\ Key)\ (qH\ :\ \ensuremath{\mathbb{N}})\ [inst\_5\ :\ Fintype\ Xs]\\
+\ \ \ \ [inst\_6\ :\ Fintype\ K0]\ [inst\_7\ :\ Fintype\ Zx]\ [inst\_8\ :\ Fintype\ T]\\
+\ \ \ \ [inst\_9\ :\ Fintype\ Key]\ [inst\_10\ :\ Fintype\ \ensuremath{\Omega}]\ [Nonempty\ Xs]\ [Nonempty\ \ensuremath{\Omega}]\\
+\ \ \ \ [inst\_13\ :\ Inhabited\ Zx]\ (A\ :\ SkAdv\ Pub\ K0\ Zx\ T\ Key\ \ensuremath{\Omega}),\\
+\ \ \ \ advSk\ sp\ qH\ A\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ensuremath{\uparrow}qH\ *\ advPred\ sp\ qH\ A\ +\ \ensuremath{\uparrow}qH\ /\ \ensuremath{\uparrow}(Fintype.card\ Key)
+\end{leanbox}}
+
+\newcommand{\LeanThmSharesAreMlKem}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/MlKemShares.lean\\
+theorem\ shares\_are\_mlkem\ :\\
+\ \ \ensuremath{\forall}\ (p\ :\ Params)\ (hs\ :\ Hashes),\\
+\ \ \ \ (\ensuremath{\forall}\ (x\ :\ Bytes),\ List.length\ (hs.H\ x)\ =\ 32)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (rho\ z\ c\ :\ Bytes),\\
+\ \ \ \ \ \ \ \ List.length\ rho\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ensuremath{\forall}\ (shares\ :\ List\ (List\ Poly\ \ensuremath{\times}\ List\ Poly)),\\
+\ \ \ \ \ \ \ \ \ \ \ \ (\ensuremath{\forall}\ x\ \ensuremath{\in}\ shares,\ x.1.length\ =\ p.k\ \ensuremath{\land}\ x.2.length\ =\ p.k)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \ensuremath{\le}\ shares.length\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ shares.length\ \ensuremath{\le}\ 5\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ AllClear\ shares.length\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (decryptW\ p\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ ntt\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (vsum\ p.k\ (List.map\ Prod.fst\ shares)))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ c)\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ combinedEk\ p\ hs\ rho\ shares\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (keyGenFrom\ p\ hs\ rho\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (vsum\ p.k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ Prod.fst\ shares))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (vsum\ p.k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ Prod.snd\ shares))).1\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ jointKey\ hs\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (hs.H\ (combinedEk\ p\ hs\ rho\ shares))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (wShares\ p\ c\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ (fun\ x\ \ensuremath{\mapsto}\ List.map\ ntt\ x.1)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ shares))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ decapsNoFo\ p\ hs\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ ((keyGenFrom\ p\ hs\ rho\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (vsum\ p.k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ Prod.fst\ shares))\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (vsum\ p.k\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (List.map\ Prod.snd\ shares))).2\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ combinedEk\ p\ hs\ rho\ shares\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hs.H\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (combinedEk\ p\ hs\ rho\ shares)\ ++\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ z)\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ c
+\end{leanbox}}
+
+\newcommand{\LeanThmKeygenNoiseExact}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/MlKemShares.lean\\
+theorem\ keygen\_noise\_exact\ :\\
+\ \ \ensuremath{\forall}\ (m\ :\ \ensuremath{\mathbb{N}})\ (pre\ post\ :\ List\ (Fin\ m\ \ensuremath{\to}\ Fin\ 256\ \ensuremath{\to}\ Fin\ 4\ \ensuremath{\to}\ Bool))\\
+\ \ \ \ (f\ :\ Fin\ m\ \ensuremath{\to}\ Poly),\\
+\ \ \ \ Fintype.card\\
+\ \ \ \ \ \ \ \ \{\ y\ //\\
+\ \ \ \ \ \ \ \ \ \ (fun\ r\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ cbdPoly\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (xorAll\ (pre\ ++\ y\ ::\ post)\ r))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ f\ \}\ =\\
+\ \ \ \ \ \ Fintype.card\\
+\ \ \ \ \ \ \ \ \{\ B\ //\\
+\ \ \ \ \ \ \ \ \ \ (fun\ r\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ samplePolyCbd\ 2\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (bytesOf\ (B\ r)))\ =\\
+\ \ \ \ \ \ \ \ \ \ \ \ f\ \}
+\end{leanbox}}
+
+\newcommand{\LeanThmDecodeFailNumbers}{\begin{leanbox}
+--\ [Mechanized]\ lean-games/DecodeFailure.lean\\
+theorem\ honest\_fail\_numbers\ :\\
+\ \ \ensuremath{\forall}\ (hs\ :\ Hashes)\ (rho\ :\ Bytes),\\
+\ \ \ \ List.length\ rho\ =\ 32\ \ensuremath{\to}\\
+\ \ \ \ \ \ \ensuremath{\forall}\ (m\ :\ Bytes),\\
+\ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 2\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem768\ hs\ rho\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-75)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 3\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem768\ hs\ rho\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-68)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 4\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem768\ hs\ rho\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-75)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 5\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem768\ hs\ rho\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ m\ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-72)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 2\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem1024\ hs\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ rho\ m\ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-94)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 3\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem1024\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hs\ rho\ m\ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-86)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 4\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem1024\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hs\ rho\ m\ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-94)\ \ensuremath{\land}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Pr\ fun\ x\ \ensuremath{\mapsto}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ensuremath{\neg}Good\ 5\ m\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ (Wof\ mlkem1024\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ hs\ rho\ m\ x))\ \ensuremath{\le}\\
+\ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ 2\ \textasciicircum{}\ (-90)
+\end{leanbox}}
+
+\newcommand{\LeanGamesAxiomTableRows}{%
+\nolinkurl{ind1cca_le_col} & \nolinkurl{lean-games/Kem.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{unbound_attack_advantage} & \nolinkurl{lean-games/Attack.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{bound_attack_fails} & \nolinkurl{lean-games/Attack.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{tls_real_bound_sha256} & \nolinkurl{lean-games/KeySchedule.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{tls_open_real_bound_sha256} & \nolinkurl{lean-games/KeyScheduleOpen.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{ms_real_bound_sha256} & \nolinkurl{lean-games/MasterSecret.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{sk_le} & \nolinkurl{lean-games/Hybrid.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{shares_are_mlkem} & \nolinkurl{lean-games/MlKemShares.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{keygen_noise_exact} & \nolinkurl{lean-games/MlKemShares.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+\nolinkurl{honest_fail_numbers} & \nolinkurl{lean-games/DecodeFailure.lean} & [Mechanized] & \texttt{propext, Classical.choice, Quot.sound} \\
+}
