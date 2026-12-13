@@ -419,6 +419,17 @@ owner 90.2, builders 9.12 DREGG); closed by the requester.
 | open + settle + close_buffer (the prover) | 28,719 | [M6sXcP3q…](https://explorer.solana.com/tx/M6sXcP3qMDKeBecLDWEVLDBkb3sSEhhtZHA4SCdBWb8jQjtdrGtu3maFAFbndAMmfi9ugBmTvHrJj9GTycd9pqq?cluster=devnet) |
 | close_request | 5,753 | [2WZfQ2wX…](https://explorer.solana.com/tx/2WZfQ2wXsjmTJpbdRV9TPyFgh6J7bCvky6kAm7f7L8XGRxqCZ3j8mTYgu8MvnPqhnNW2ZCXd4mv3PBGhkVT7Pyeu?cluster=devnet) |
 
+**Post-evacuation verification (`hbox` pool prover + GCP TDX seat, zero `bb2` dependency).** After stopping all `bb2`
+daemons, closing `2YTP2FDV…`, and moving `prover`, `keeper`, and `drip` onto `hbox`, a checked `TLS_AES_128_GCM_SHA256`
+pool request [`4iUFsntaZoKt3PCPSTe6LhKNUWWewTQrwCMknetiLndo`](https://explorer.solana.com/address/4iUFsntaZoKt3PCPSTe6LhKNUWWewTQrwCMknetiLndo?cluster=devnet)
+(`request create … --pool --seat tdx --prover 9jCYhUZS… --suite aes128`) was fulfilled by the `hbox` prover from its
+warm prepared TDX session in 17.2 s (`1797133482`, slot `532491724`, settled and closed:
+[38MPgmTt…](https://explorer.solana.com/tx/38MPgmTteQKLTqEqGKoAUUrw6XMi3eDk6n6WSaAWzJYqjpNq4kfFCW1x9WqnwsdYVvwHp29H7uMqq6cZg1fEs9TY?cluster=devnet),
+[4tPjxZgc…](https://explorer.solana.com/tx/4tPjxZgcRzc4BEyt7JfotcNstLNJPZoYwt1YpuHXAXdexNX6TPM8ieCaQ6rb4deqRbeycPbNDi9gLFhe3bXEApNs?cluster=devnet),
+[SkoPiKLS…](https://explorer.solana.com/tx/SkoPiKLSizJ2AZHunW7frmgWihdmgJWQHhkcypdPWkdKU5UM8XkNtNQqwagPQLjXyu19D49YYeQhpzGL52Hj6Ca?cluster=devnet),
+[5Zu2ngop…](https://explorer.solana.com/tx/5Zu2ngopWKf2ZwQkZLtxk8d42aEkmGo2yRyqqLtXrYWLzbuq5bZwsEycRh8skQRH2uJGoGPBKbZGE7YFDkXpgHUX?cluster=devnet),
+[PGNfXXbW…](https://explorer.solana.com/tx/PGNfXXbWvgA8EYXgbHcoX4gCw7sM1WbKZ4xEJ4xds7RNkhwWGC5mWRCee6j5eUZsCoCi9WPqpqPX8WWk2pmNL1w?cluster=devnet)).
+
 Earlier runs of the example consumer and watchtower sentry against the previous TDX image (`e94dfaba…` of `2e16c1d`) are kept below for reference:
 
 **The example consumer accepting by image and platform, and refusing otherwise.** The consumer
