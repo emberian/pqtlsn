@@ -25,7 +25,7 @@ import eventlog  # noqa: E402
 import mkdisk  # noqa: E402
 import releases  # noqa: E402
 
-EVIDENCE_DIRS = ["gcp-2026-12-10", "gcp-2026-12-11", "gcp-2026-12-12"]
+EVIDENCE_DIRS = sorted(d for d in os.listdir(HERE) if d.startswith("gcp-") and os.path.isdir(os.path.join(HERE, d)))
 Q10 = "gcp-2026-12-10/{}.quote"
 Q11 = "gcp-2026-12-11/devnet-public.c4-standard-2.f21e6b48.quote"
 TEST_IMAGE = "34d86d709e1742ebfae4a4d36f6fc7cf536497cfdf4e86d1b62882af57831145"
