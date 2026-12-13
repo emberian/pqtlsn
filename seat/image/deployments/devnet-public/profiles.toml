@@ -10,9 +10,9 @@ cluster = "devnet"
 rpc = ["https://api.devnet.solana.com", "https://api.devnet.sonic.game"]
 genesis = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 commitment = "finalized"
-mint = "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB"
+mint = "3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca"
 builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
-programs = { base = "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS" }
+programs = { base = "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb" }
 
 [devnet.seats.attested]
 # fee floors: the stock ones (the profile's defaults, `pqtlsn_sol_wire::fees::Floors::SEAT`)

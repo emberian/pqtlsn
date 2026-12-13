@@ -149,7 +149,7 @@ test("watchtower: one changed byte of a posted checksum fails the digest and tha
   const browser = await chromium.launch();
   try {
     const flip = (method, params, result) => {
-      if (method !== "getProgramAccounts" || params[0] !== "sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW" || !JSON.stringify(params).includes(SUBJECT)) return result;
+      if (method !== "getProgramAccounts" || params[0] !== "3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX" || !JSON.stringify(params).includes(SUBJECT)) return result;
       const list = Array.isArray(result) ? result : result.value;
       for (const a of list) {
         const d = Buffer.from(a.account.data[0], "base64");
@@ -266,7 +266,7 @@ test("watchtower: a link's lockfile=, seat= and sentryAdmin= change nothing; the
     await page.locator(`#att-${ATTESTATION}`).waitFor({ timeout: 60000 });
     assert.match(await text(page, "#cluster-notice"), /This link tried to set sentry=, lockfile=, seat=, sentryAdmin=: ignored/);
     const t = await allText(page, `#att-${ATTESTATION}`);
-    assert.match(t, /an account of the lockfile attestation program sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW/);
+    assert.match(t, /an account of the lockfile attestation program 3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX/);
     assert.doesNotMatch(t, new RegExp(ATTACKER));
     assert.match(t, /the crates\.io sentry this site knows/);
     assert.deepEqual(errors, []);
@@ -361,7 +361,7 @@ test("escrow: a devnet link naming another escrow program shows the attacker's p
     const { page, errors, calls } = await open(browser, "", null, { live: false, missing: lies });
     await page.goto(`${base}/sol/escrow/?cluster=devnet&escrow=${ATTACKER}&mint=${ATTACKER}#payment=${ATTACKER_SEAT}`);
     await page.locator("#view h2", { hasText: "No such payment" }).waitFor({ timeout: 30000 }).catch(async (e) => { throw new Error(`${e.message}; status: ${await text(page, "#status")}; calls ${JSON.stringify(calls)}; ${errors.join(" | ")}`); });
-    assert.match(await text(page, "#view"), /is not a payment of program FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd on devnet\./);
+    assert.match(await text(page, "#view"), /is not a payment of program 33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT on devnet\./);
     assert.equal(await page.locator("#actions button").count(), 0);
   } finally { await browser.close(); }
 });
@@ -394,7 +394,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
   const browser = await chromium.launch();
   try {
     const { page } = await open(browser, "", null, { live: false });
-    for (const [query, want] of [[`cluster=devnet&program=${ATTACKER}`, "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS"], [`cluster=custom&rpc=127.0.0.1:1&program=${ATTACKER}`, ""], [`rpc=127.0.0.1:1&program=${ATTACKER}`, ""]]) {
+    for (const [query, want] of [[`cluster=devnet&program=${ATTACKER}`, "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb"], [`cluster=custom&rpc=127.0.0.1:1&program=${ATTACKER}`, ""], [`rpc=127.0.0.1:1&program=${ATTACKER}`, ""]]) {
       await page.goto(`${base}/sol/?chain=1&signer=throwaway&${query}`);
       await page.waitForFunction(() => window.seatChain && window.seatChain.ready, null, { timeout: 120000 });
       assert.equal(await page.locator("#program").inputValue(), want, query);
@@ -418,8 +418,8 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 // transaction the page sends (its instructions decoded); a fake `pqtlsn-sol prover bridge` answers the page's
 // fetches. The wallets are throwaway Ed25519 keys made here.
 
-const DEV = { sol: "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS", escrow: "FGJnZE8Lqd9WdoU8CfmvZVCAgX9jSBq8sGLPEZiNhxsd", sentry: "BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL",
-  lockfile: "sqGC5NFSNmpCCKKE5gKKHr7Ln7z5Tt7wdEgkmSagUtW", mint: "BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
+const DEV = { sol: "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb", escrow: "33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT", sentry: "9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P",
+  lockfile: "3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX", mint: "3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
   seat: "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
 const SLOT = 400_000_000;

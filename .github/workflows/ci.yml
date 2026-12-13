@@ -264,7 +264,7 @@ jobs:
       - name: the demo pages' encoders build what the Rust clients build (sol/apps)
         working-directory: sol
         run: |
-          SOL_PQTLSN_DREGG_MINT=BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP \
+          SOL_PQTLSN_DREGG_MINT=3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca SOL_PQTLSN_BUILDER=4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP \
             cargo run --locked -q -p pqtlsn-sol-client --example apps_fixtures | diff -u apps/test/fixtures.json -
           # The tests read the site seat/site.mjs assembles, which carries the seat's wasm (built above).
           node --test apps/test/encode.test.mjs apps/test/links.test.mjs apps/test/pages.test.mjs apps/test/drip.test.mjs

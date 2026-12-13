@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { freshKeypair } from "../../../seat/node-key.mjs";
 import { drip } from "../drip.mjs";
 import { b58encode, b64decode } from "../../../explorer/codec.js";
-import { signatureOf } from "../../../seat/web/solana.js";
+import { ata, parseTx, signatureOf } from "../../../seat/web/solana.js";
 
 const dir = mkdtempSync(join(tmpdir(), "pqtlsn-drip-"));
 process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
@@ -24,9 +24,9 @@ const LAST_VALID = 100;
 
 /** A cluster where VISITOR sent the drip MIN lamports in transaction "deposit". `c.height` is the
  *  confirmed block height, `c.status(sig)` a sent transaction's status, `c.down` the methods that
- *  fail; `c.sent` the signatures sent. */
+ *  fail; `c.sent` the signatures sent and `c.raw` their decoded transaction bytes. */
 function cluster(drip) {
-  const c = { height: 50, status: () => null, down: new Set(), sent: [] };
+  const c = { height: 50, status: () => null, down: new Set(), sent: [], raw: [] };
   globalThis.fetch = async (_url, { body }) => {
     const { id, method, params } = JSON.parse(body);
     if (c.down.has(method)) return new Response("", { status: 500 });
@@ -35,7 +35,7 @@ function cluster(drip) {
       getTransaction: () => ({ meta: { err: null, innerInstructions: [] }, transaction: { message: { instructions: [
         { program: "system", parsed: { type: "transfer", info: { source: VISITOR, destination: drip, lamports: MIN } } }] } } }),
       getLatestBlockhash: () => ({ context: { slot: 1 }, value: { blockhash: b58encode(new Uint8Array(32).fill(9)), lastValidBlockHeight: LAST_VALID } }),
-      sendTransaction: () => { const s = signatureOf(b64decode(params[0])); c.sent.push(s); return s; },
+      sendTransaction: () => { const tx = b64decode(params[0]); const s = signatureOf(tx); c.raw.push(tx); c.sent.push(s); return s; },
       getSignatureStatuses: () => ({ context: { slot: 1 }, value: params[0].map((s) => c.status(s)) }),
       getBlockHeight: () => c.height,
       getMinimumBalanceForRentExemption: () => 2_074_080,
@@ -47,14 +47,14 @@ function cluster(drip) {
 }
 const confirmed = { slot: 2, confirmations: 1, err: null, confirmationStatus: "confirmed" };
 
-function setup(lines = []) {
+function setup(lines = [], opts = {}) {
   const key = freshKeypair();
   const journal = join(dir, `journal-${n++}`);
   writeFileSync(journal, lines.map((l) => JSON.stringify(l) + "\n").join(""));
   const c = cluster(key.address);
-  const make = () => drip({ url: "http://cluster.invalid/", key, mint: MINT, amount: 5n, min: MIN, journal, pollMs: 1 });
+  const make = () => drip({ url: "http://cluster.invalid/", key, mint: MINT, amount: 5n, min: MIN, journal, pollMs: 1, ...opts });
   const states = () => readFileSync(journal, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l).state);
-  return { c, make, states };
+  return { c, key, make, states };
 }
 
 test("a send that fails before anything is signed leaves the signer owed, and the next pass pays it", async () => {
@@ -129,4 +129,27 @@ test("a signed payment whose outcome is unknown is not sent again; at restart th
 test("a journal line in a state the drip does not know stops it, rather than being guessed at", () => {
   const { make } = setup([{ to: VISITOR, request: "deposit", state: "sending" }]);
   assert.throws(make, /state "sending" is none of/);
+});
+
+test("mints on demand as mint authority by default (MintToChecked = 14) and transfers from float when asked (TransferChecked = 12)", async () => {
+  {
+    const { c, key, make } = setup();
+    c.status = () => confirmed;
+    await make().pass();
+    const { message, keys } = parseTx(c.raw[0]);
+    const ownAta = b58encode(await ata(key.address, MINT));
+    assert.ok(!keys.includes(ownAta), "mint-authority mode needs no float account");
+    assert.equal(message.slice(-10)[0], 14, "Token-2022 MintToChecked discriminator");
+    assert.equal(message.slice(-1)[0], 6, "6 decimals");
+  }
+  {
+    const { c, key, make } = setup([], { float: true });
+    c.status = () => confirmed;
+    await make().pass();
+    const { message, keys } = parseTx(c.raw[0]);
+    const ownAta = b58encode(await ata(key.address, MINT));
+    assert.ok(keys.includes(ownAta), "float mode transfers from the drip's ATA");
+    assert.equal(message.slice(-10)[0], 12, "Token-2022 TransferChecked discriminator");
+    assert.equal(message.slice(-1)[0], 6, "6 decimals");
+  }
 });

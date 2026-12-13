@@ -108,10 +108,10 @@ feeds programs deployed beside these):
 
 | | address |
 |---|---|
-| sol-pqtlsn | `aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS` |
-| example consumer | `2X7qsd4iuTeAdFYKhGhYhABimVLCgJcKSCtFcxjdpFUX` |
-| registry sentry | `BNuR1tR3ehmzuPJE7GKbFCo6p6UWup8ssiT149dVTTBL` |
-| DREGG (devnet test) mint, Token-2022 | `BZJ9BuNDntUS6Kg5pDkA9y2UDeuHyvMbw7YXsF9QMeBB` |
+| sol-pqtlsn | `FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb` |
+| example consumer | `F2CWb17RGdiMa4DTZxk7LbbNwBh9Zjhza6fMWzXcCsib` |
+| registry sentry | `9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P` |
+| DREGG (devnet test) mint, Token-2022 | `3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
 | a demo seat you may use | `4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY` at `2.31.77.40:47910` (TCP) |
 

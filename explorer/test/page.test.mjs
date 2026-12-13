@@ -303,7 +303,7 @@ test("a devnet link naming other program ids reads devnet's own, and says it ign
   try {
     assert.deepEqual(unrecorded, [], "every call names devnet's own programs (the recording has no other)");
     assert.match(text, /✓ opens the secret commitment of the statement/);
-    assert.equal(await page.inputValue("#program"), "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS");
+    assert.equal(await page.inputValue("#program"), "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb");
     assert.match(await page.textContent("#cluster-note"), /This link tried to set program=, sol=, sentry=: ignored/);
   } finally { await done(); }
 });

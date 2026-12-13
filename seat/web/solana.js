@@ -47,6 +47,11 @@ export async function createAtaIx(payer, owner, mint) {
 export const transferCheckedIx = (from, mint, to, authority, amount, decimals) =>
   ({ program: key(TOKEN_2022), data: cat(Uint8Array.of(12), le(amount, 8), Uint8Array.of(decimals)), keys: [meta(from, false, true), meta(mint, false, false), meta(to, false, true), meta(authority, true, false)] });
 
+/** Token-2022's MintToChecked of `amount` base units of `mint` to `to` (a token account), by
+ *  `mint`'s mint `authority`, at `decimals`. */
+export const mintToCheckedIx = (mint, to, authority, amount, decimals) =>
+  ({ program: key(TOKEN_2022), data: cat(Uint8Array.of(14), le(amount, 8), Uint8Array.of(decimals)), keys: [meta(mint, false, true), meta(to, false, true), meta(authority, true, false)] });
+
 /** The System program's Transfer of `lamports` from `from` to `to`. */
 export const transferIx = (from, to, lamports) =>
   ({ program: key(SYSTEM), data: cat(le(2, 4), le(lamports, 8)), keys: [meta(from, true, true), meta(to, false, true)] });

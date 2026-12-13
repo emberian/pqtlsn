@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { Proxy, allowed, sendable, invokedPrograms, clientOf } from "./rpc-proxy.mjs";
 import { b58decode } from "../explorer/codec.js";
 
-const PROG = "aQTLjz5u3FJMd2y1qZiMadaHktSoXUfqzrMCMX7cQwS", OTHER = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+const PROG = "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb", OTHER = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 const UPSTREAM = "https://mainnet.example-provider.com/?api-key=SECRET-KEY-123";
 const ADDR = "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn";
 const SIG = "5".repeat(88);
