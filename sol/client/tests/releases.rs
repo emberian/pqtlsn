@@ -14,7 +14,8 @@ fn image_dir() -> PathBuf {
 
 const DEVNET_IMAGE: &str = "e093b1b8af90d8ad21ab88692a22b78ae8f2cd5d1fdda4ff71bad6e7cc2580e5";
 const PUBLIC_IMAGE: &str = "6f96088cefebe1ce26bd2131928a70eca3afa21f829c353732a7872d7db674c8";
-const MAINNET_IMAGE: &str = "e94dfabae4cec8512b3b95d9ab280f98d9160819d4091e6679bb503ddfd0ad11";
+const MAINNET_IMAGE_V15: &str = "e94dfabae4cec8512b3b95d9ab280f98d9160819d4091e6679bb503ddfd0ad11";
+const MAINNET_IMAGE: &str = "09be30c9a47e9c6de1b8473c06d44a831c5fc244b1ab52d58fcbae56d0aed726";
 const C4_F21E: &str = "4b804665513c118e154d351f96d043bb78837b21c2a0f1eb6350f2a7340979c4";
 const C4_8FD7: &str = "4b2fa09feed8ea84e87361155ad7aebff43024d1fb1c169f6716ff5b813ff22e";
 const C3_F21E: &str = "c650051e98b170cf1a0620c308d2aa6f82c0e45f6e985c9cbc84efd415be6542";
@@ -28,6 +29,7 @@ fn the_published_releases_check_from_their_evidence() {
         [
             ("devnet".to_string(), DEVNET_IMAGE.to_string()),
             ("devnet-public".to_string(), PUBLIC_IMAGE.to_string()),
+            ("devnet-mainnet".to_string(), MAINNET_IMAGE_V15.to_string()),
             ("devnet-mainnet".to_string(), MAINNET_IMAGE.to_string())
         ]
     );
@@ -54,11 +56,15 @@ impl Copy {
     fn new(tag: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("pqtlsn-releases-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for sub in ["gcp-2026-12-10", "gcp-2026-12-11", "gcp-2026-12-12"] {
-            std::fs::create_dir_all(dir.join(sub)).unwrap();
-            for e in std::fs::read_dir(image_dir().join(sub)).unwrap() {
-                let e = e.unwrap();
-                std::fs::copy(e.path(), dir.join(sub).join(e.file_name())).unwrap();
+        for entry in std::fs::read_dir(image_dir()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("gcp-") && entry.file_type().unwrap().is_dir() {
+                std::fs::create_dir_all(dir.join(&name)).unwrap();
+                for e in std::fs::read_dir(entry.path()).unwrap() {
+                    let e = e.unwrap();
+                    std::fs::copy(e.path(), dir.join(&name).join(e.file_name())).unwrap();
+                }
             }
         }
         let original = std::fs::read_to_string(image_dir().join("RELEASES.json")).unwrap();
