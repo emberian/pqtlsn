@@ -30,3 +30,4 @@ import PqTlsn.Spec.Gf128
 import PqTlsn.Circuit.Gf128
 import PqTlsn.Spec.Sha3
 import PqTlsn.Spec.MlKem
+import PqTlsn.ConciseGarbledRam

@@ -51,6 +51,7 @@ pub mod daemon;
 pub mod error;
 pub mod gadgets;
 pub mod garble;
+pub mod gram;
 pub mod gtp;
 pub mod identity;
 pub mod keyupdate;
