@@ -79,9 +79,9 @@ the relay, or the machine a seat lives on cannot answer in the seat's place. You
 for that account (several given to `init --rpc` are tried in order: a read comes from the first that answers).
 
 ```toml
-[devnet.seats.bb2]
-account = "HvosLijbBrwdefgDkuRjt6cMLjzRKEEyNHBaSG1tzbaX"
-tcp     = "2.31.77.40:47910"                       # a seat daemon (`pqtlsn-sol seat run`)
+[devnet.seats.tdx]
+account = "H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o"
+tcp     = "35.208.78.86:47910"                     # a seat daemon (`pqtlsn-sol seat run` or attested VM)
 
 [devnet.seats.tab]
 account = "<the tab's seat account>"

@@ -113,10 +113,10 @@ feeds programs deployed beside these):
 | registry sentry | `9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P` |
 | DREGG (devnet test) mint, Token-2022 | `3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca` |
 | builders' wallet of these builds | `4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP` |
-| a demo seat you may use | `2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs` at `2.31.77.40:47910` (TCP) |
+| a demo seat you may use | `H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o` at `35.208.78.86:47910` (TCP, GCP Intel TDX attested seat) |
 
-The demo seat is a `pqtlsn-sol seat run` on one of our build machines. **There is no promise of uptime**: it may be
-stopped, moved or replaced by another seat at any time (each seat layout change gives it a new address). It
+The demo seat is an attested `pqtlsn-sol` seat VM running in GCP Intel TDX (`sol/DEVNET.md`). **There is no promise of uptime**: it may be
+stopped, moved or replaced by another seat at any time (each seat layout change or VM reboot gives it a new address). It
 serves any host, at most four sessions at once, for the stock seat fee (67 test DREGG; under the response check 108
 declaring ChaCha20-Poly1305 or 86 declaring AES-128-GCM,
 more for longer templates, more requests or larger response limits: `ask` prints the sum before it signs). Whatever
@@ -134,15 +134,16 @@ pqtlsn-sol init --cluster devnet --keypair me.json
 # The demo seat goes into the profile: its account and where it listens.
 cat >> "$PQTLSN_SOL_HOME/profiles.toml" <<'END'
 [devnet.seats.demo]
-account = "4v8NQk8sTnjFBDBncGNHsPL9TaWpNFaXR9e6fRbeZCnY"
-tcp = "2.31.77.40:47910"
+account = "H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o"
+tcp = "35.208.78.86:47910"
 END
 pqtlsn-sol ask https://api.kraken.com/0/public/Time --pointer /result/unixtime --type number --seat demo
 ```
 
 The seat fee is escrowed from your DREGG account when the request is created and paid to the seat's owner at
-settlement (with the builders' 5% beside it). The test mint has no mint authority, so test DREGG comes only from
-someone who holds it: the deployer above holds most of it; ask for some in an issue. To run your own seat or prover on devnet instead, follow
+settlement (with the builders' 5% beside it). To obtain test DREGG on devnet, send `0.001 SOL` to the devnet drip
+(`FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG`, which holds the test mint's mint authority and mints 1,000 test DREGG
+once per wallet; the demo web pages offer a button for this). To run your own seat or prover on devnet instead, follow
 [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md) and [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) with the profile
 `init --cluster devnet` wrote; `sol/DEVNET.md` lists the configurations of the seats and the prover that ran there.
 

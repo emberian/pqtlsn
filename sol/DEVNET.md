@@ -58,44 +58,50 @@ owned is gone with them: sol-pqtlsn `aQTLjz5u…`, the consumer `2X7qsd4i…`, t
 ## Seats, a prover, a keeper and a relay that stay up
 
 Each was set up as `docs/RUNNING_A_SEAT.md` and `docs/RUNNING_A_PROVER.md` give it: `pqtlsn-sol init --cluster devnet
---keypair <its key>`, then `seat create` / `seat run`, `prover run` or `relay`, with the binaries of `4b7a520` (built on
-bb2 from an export, `pqtlsn` `741eec76…`, `pqtlsn-sol` `93391efa…`, and copied to persvati). Each runs detached under
-`swarm-build`'s cgroup with a PID file; each directory's `start.sh` refuses to start a second copy, and reads the binary
-directory from the file `bin` beside it. The Solana keys are the previous deployment's (made on their own machines,
-funded from the deployer); the seat seeds are new, made by `seat create` (a height-16 Jorts key: 3.2 s on bb2's 32 threads).
+--keypair <its key>`, then `seat create` / `seat run`, `prover run` or `relay`, with the binaries of `4b7a520` (built
+from an export, `pqtlsn` `741eec76…`, `pqtlsn-sol` `93391efa…`, static musl `pqtlsn-sol` `4d6fcec1…`, copied to `hbox`
+and `persvati`). Each local daemon runs detached with a PID file; each directory's `start.sh` refuses to start a second
+copy, and reads the binary directory from the file `bin` beside it. The Solana keys are the previous deployment's; the
+non-TEE seat seeds are new, made by `seat create` (a height-16 Jorts key).
+
+The earlier `bb2` seat [`2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs`](https://explorer.solana.com/address/2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs?cluster=devnet) (`2.31.77.40:47910`) was stopped and retired on-chain on 2026-12-13 ([`gUozvw45…`](https://explorer.solana.com/tx/gUozvw45yWgWhSoE3hYhXucWh1N6tYsEZ8vUuP6gLwSnJh9rUDoQnU3BzYq6a5RNrNzc55dQApzTToxhV12P277?cluster=devnet)) when the prover, keeper, and drip daemons were evacuated off `bb2` onto `hbox` (`/tank/pqtlsn/devnet5/`).
 
 | | account | key (pays, is paid) | reached at | directory | stop |
 |---|---|---|---|---|---|
-| bb2 seat | [`2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs`](https://explorer.solana.com/address/2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs?cluster=devnet) (link key pin `9d1a390a…`) | `4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo` | TCP `2.31.77.40:47910` | `/home/build/pqtlsn-devnet5/seat/` (profile in `home/`, seeds in `home/devnet/seat-bb2/`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet5/seat/seat.pid)'` |
+| GCP attested seat (TDX, `pqtlsn-seat`) | [`H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o`](https://explorer.solana.com/address/H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o?cluster=devnet) (link key Keccak `9a09af43…`, image `09be30c9…`) | owner `5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B`, payer `FJiPwk7h7W2jvucjHaGQXg69Gus3N7G6yZeCPohJAja9` | TCP `35.208.78.86:47910` (public reserved IP) | Google Cloud, us-central1-b (below) | `gcloud compute instances delete pqtlsn-seat --zone us-central1-b` |
 | persvati seat | [`DHqPouMbvRGCRBxnqp6yAJTqrz4hoWbxZGpbkvvQSzMn`](https://explorer.solana.com/address/DHqPouMbvRGCRBxnqp6yAJTqrz4hoWbxZGpbkvvQSzMn?cluster=devnet) (link key pin `a4ee1d87…`) | `CKtGjWedZHfF2wbHYjog1eWTbWQsMwFqawmZqdnm4yRu` | TCP `192.168.50.120:47920` (home LAN only) | `/home/ember/mdpool/pqtlsn/devnet5/seat/` | `ssh persvati-lan 'kill $(cat /home/ember/mdpool/pqtlsn/devnet5/seat/seat.pid)'` |
-| bb2 pool prover (`prover run`) | prover `9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` (ML-DSA pin `b699e1f5…`) | itself | dials its seats (`bb2` `127.0.0.1:47910`, `tdx` `35.208.78.86:47910`); tabs dial its direct endpoint, WebTransport UDP `2.31.77.40:47930` | `/home/build/pqtlsn-devnet5/prover/` (registration in `home/devnet/prover-direct/registration.hex`) | `ssh bb2 'kill $(cat /home/build/pqtlsn-devnet5/prover/prover.pid)'` |
-| bb2 keeper | `8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU` | itself | dials the bb2 seat at `127.0.0.1:47910` | `/home/build/pqtlsn-devnet5/keeper/` (`keeper-loop.sh`, `keeper.out`) | `ssh bb2 'kill -- -$(cat /home/build/pqtlsn-devnet5/keeper/keeper.pid)'` (the loop and a pass in flight) |
-| bb2 test-DREGG drip (`sol/apps/drip.mjs`) | `FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG` (mint authority of `3UMgqvvb…`) | itself | on-chain (0.001 SOL sent mints 1,000 test DREGG on demand, once per wallet) | `/home/build/pqtlsn-devnet5/drip/` (`run.sh`, `run.pid`) | `ssh bb2 'kill -- -$(cat /home/build/pqtlsn-devnet5/drip/run.pid)'` |
-| GCP attested seat (TDX, `pqtlsn-seat`) | [`H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o`](https://explorer.solana.com/address/H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o?cluster=devnet) (link key Keccak `9a09af43…`, image `09be30c9…`) | owner `5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B`, payer `FJiPwk7h7W2jvucjHaGQXg69Gus3N7G6yZeCPohJAja9` | TCP `35.208.78.86:47910` | Google Cloud, us-central1-b (below) | `gcloud compute instances delete pqtlsn-seat --zone us-central1-b` |
+| hbox pool prover (`prover run`) | prover `9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn` (ML-DSA pin `b699e1f5…`) | itself | dials its seats (`tdx` `35.208.78.86:47910`, `persvati` `192.168.50.120:47920`); no public direct UDP port (`proverDirect: null`) | `/tank/pqtlsn/devnet5/prover/` | `ssh hbox 'kill $(cat /tank/pqtlsn/devnet5/prover/prover.pid)'` |
+| hbox keeper | `8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU` | itself | dials `tdx` (`35.208.78.86:47910`) and `persvati` (`192.168.50.120:47920`) | `/tank/pqtlsn/devnet5/keeper/` (`keeper-loop.sh`, `keeper.out`) | `ssh hbox 'kill -- -$(cat /tank/pqtlsn/devnet5/keeper/keeper.pid)'` (the loop and a pass in flight) |
+| hbox test-DREGG drip (`sol/apps/drip.mjs`) | `FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG` (mint authority of `3UMgqvvb…`) | itself | on-chain (0.001 SOL sent mints 1,000 test DREGG on demand, once per wallet) | `/tank/pqtlsn/devnet5/drip/` (`run.sh`, `run.pid`) | `ssh hbox 'kill -- -$(cat /tank/pqtlsn/devnet5/drip/run.pid)'` |
+| hbox soak monitor (`status --watch`) | read-only (no keypair) | none | polls `persvati`, TDX owner `5Kiu1Zv6…`, FMSPC `20a06d080000`, and 5 active wallets every 300 s | `/tank/pqtlsn/soak/` (`devnet-soak.toml`, `watch.pid`) | `ssh hbox 'kill $(cat /tank/pqtlsn/soak/watch.pid)'` |
 | GCP relay (`pqtlsn-sol relay`, open admission, `pqtlsn-relay`) | | | WebTransport UDP and provers TCP, both `35.209.111.99:47970` | Google Cloud, us-central1-b (below); registration `/var/lib/pqtlsn-relay/home/devnet/relay/registration.hex` | `sudo systemctl stop pqtlsn-relay` on the instance |
 
 Before stopping one, check that its PID file still names it: `tr '\0' ' ' < /proc/$(cat <pid file>)/cmdline` shows
-`pqtlsn-sol seat run bb2` (or `seat run persvati`, `prover run`, `sh …/keeper-loop.sh`, `pqtlsn-sol … relay …`).
+`pqtlsn-sol seat run persvati` (or `prover run`, `sh …/keeper-loop.sh`, `sh …/drip/run.sh`, `status --watch`, `pqtlsn-sol … relay …`).
 Never start a second `seat run` on a seat's keys or restore its journal (`docs/RUNNING_A_SEAT.md`).
 
 - The seats serve any host (`serve.servers` unset), both engines, at the stock fees `seat create` writes (67 DREGG;
   under the response check 108 declaring ChaCha20-Poly1305, 86 declaring AES-128-GCM, plus the per-KiB, per-request,
-  per-response-record and per-response-KiB terms), with an 8,192 MiB budget on bb2 and the stock 4,096 MiB budget on
-  persvati, an 18-bit hello puzzle, and 8 failures per hour per prover key. bb2's seat holds one session a prover
-  prepared ahead, for any key against a 22-bit puzzle (`limits.prepared.puzzle_bits`).
-- The prover's profile section: the stock prover fees (69 DREGG; under the check 110 declaring ChaCha20-Poly1305, 88
-  declaring AES-128-GCM, 4.2 a started KiB of template), `max_bond` the stock 395.64 DREGG, any server, seats
-  `["bb2", "tdx"]` (`bb2` `2YTP2FDV…` at `127.0.0.1:47910` and `tdx` `H5NAcYMN…` at `35.208.78.86:47910`), `poll_s` 10;
-  `[prover.warm]` one session prepared ahead with `bb2` and `tdx` for one request of up to 768 B (authenticated, X25519MLKEM768,
-  TLS_AES_128_GCM_SHA256, held up to 566 s and prepared again); `[prover.direct]` bound on `0.0.0.0:47930`, published
-  as `2.31.77.40:47930` (`wait_s` 90). Its registrations for the coming fifteen epochs are in `sol/apps/lib/chain.js`
-  (`SERVICES.devnet.proverDirect`).
-- The keeper is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` and every
-  tenth `pqtlsn-sol lockfile watch --rounds 1`, then 60 s of sleep. The live crates.io sentry is
-  `GsKRoFUFV2rvFy84gyi8yKQs3Uitz1fLxhbLRu1WTeut` (`admin = 4zrxtw5c…`) and the live OSV sentry address is
-  `AM6Fr41eRJCmZdSw9ygWxmhFZjTUSLZdxb53QNG8tv6C` (`admin = GjjDQQBw…`, `sol/apps/lib/chain.js`).
-- The relay (Google Cloud's since 2026-12-12; bb2's relay at `2.31.77.40:47970` is no longer devnet's) admits any
-  prover that proves its key may commit an OPEN request of the program (no list), with the default bounds (32 sessions, 256 MiB a session, 4 GiB of egress a UTC day).
+  per-response-record and per-response-KiB terms), with the stock 4,096 MiB budget on `persvati` and 5,376 MiB on the
+  TDX VM, an 18-bit hello puzzle, and 8 failures per hour per prover key. Both `tdx` and `persvati` hold one session a
+  prover prepared ahead against a 22-bit puzzle (`limits.prepared.puzzle_bits`).
+- The prover's profile section on `hbox`: the stock prover fees (69 DREGG; under the check 110 declaring ChaCha20-Poly1305,
+  88 declaring AES-128-GCM, 4.2 a started KiB of template), `max_bond` the stock 395.64 DREGG, any server, seats
+  `["tdx", "persvati"]` (`tdx` `H5NAcYMN…` at `35.208.78.86:47910` and `persvati` `DHqPouMb…` at `192.168.50.120:47920`),
+  `poll_s` 10; `[prover.warm]` one session prepared ahead with `tdx` and `persvati` for one request of up to 768 B
+  (authenticated, X25519MLKEM768, TLS_AES_128_GCM_SHA256, held up to the seat's limit less 30 s and prepared again).
+  Because `hbox` sits behind home NAT, `[prover.direct]` is omitted and `SERVICES.devnet.proverDirect` in
+  `sol/apps/lib/chain.js` is `null`.
+- The keeper on `hbox` is a shell loop (`keeper-loop.sh`, 6 GB cap): each pass `pqtlsn-sol lockfile keep --rounds 1` and
+  every tenth `pqtlsn-sol lockfile watch --seat tdx --rounds 1` and `--seat persvati --rounds 1`, then 60 s of sleep.
+  The live crates.io sentry is `GsKRoFUFV2rvFy84gyi8yKQs3Uitz1fLxhbLRu1WTeut` (`admin = 4zrxtw5c…`, terms updated in
+  [`DoswAEcW…`](https://explorer.solana.com/tx/DoswAEcWMcy5pM42E4XcENrDSDfYj4H7xn5czQWEhRRU5ZmgCtKiXM24XCsPtsJ51eq5HVd8jKEm6cqjrqEG3wX?cluster=devnet))
+  and the live OSV sentry is `AM6Fr41eRJCmZdSw9ygWxmhFZjTUSLZdxb53QNG8tv6C` (`admin = GjjDQQBw…`, terms updated in
+  [`3cUEPHXY…`](https://explorer.solana.com/tx/3cUEPHXYWip2Ep27bZQ4NFUqosU6kNGedbyVG3EXkkYCPnmiFCcgksMvVwqJQSYu6jtMLvw7tpxzxY9jWpmBApRz?cluster=devnet));
+  both accept `tdx`, `persvati`, and any attested seat running image `09be30c9…` on GCP `c4-standard-2` platforms
+  (`4b2fa09f…`, `4b804665…`).
+- The relay (Google Cloud's `pqtlsn-relay` at `35.209.111.99:47970`) admits any prover that proves its key may commit an
+  OPEN request of the program (no list), with the default bounds (32 sessions, 256 MiB a session, 4 GiB of egress a UTC day).
 - Health checks for this deployment run read-only via `pqtlsn-sol --profiles sol/ops/devnet-soak.toml status`
   (`docs/OPERATING.md`).
 

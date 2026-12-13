@@ -14,47 +14,33 @@ import { money, tokens, clock, h } from "./ui.js";
  *  stay up", and the keeper). They change when devnet is redeployed; the page is republished then. */
 export const SERVICES = {
   devnet: {
-    // The bb2 seat: serves any host (its `serve.servers` unset), at the stock seat fees (67 DREGG;
-    // under the check 108 for ChaCha20-Poly1305, 86 for AES-128-GCM). Run by the project (ember's machine).
-    seat: "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs",
-    seatTcp: "2.31.77.40:47910",
+    // The public GCP Intel TDX attested seat (`pqtlsn-seat`): serves any host (its `serve.servers`
+    // unset), at the stock seat fees (67 DREGG; under the check 108 for ChaCha20-Poly1305, 86 for
+    // AES-128-GCM). Always reachable on a reserved public IP.
+    seat: "H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o",
+    seatTcp: "35.208.78.86:47910",
     // null: any host.
     seatServers: null,
-    // The pool prover daemon on bb2: answers and commits pool requests naming it (or no prover) for any
-    // server its seats serve, through the bb2 seat or the attested seat on Google Cloud, at the stock prover
-    // fees (69 DREGG; under the check 110 for ChaCha20-Poly1305, 88 for AES-128-GCM), with a session
-    // prepared ahead with each.
+    // The pool prover daemon on hbox: answers and commits pool requests naming it (or no prover) for
+    // any server its seats serve, through the GCP Intel TDX attested seat (`tdx`) or the home LAN
+    // seat (`persvati`), at the stock prover fees (69 DREGG; under the check 110 for
+    // ChaCha20-Poly1305, 88 for AES-128-GCM), with a session prepared ahead with each.
     prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn",
-    // That prover's endpoint for seats in browser tabs (`[prover.direct]`, docs/RUNNING_A_PROVER.md):
-    // { registrations: { <epoch>: "<link>", ... } }, the links `pqtlsn-sol prover registration
-    // --epochs 15 --json` prints (one a certificate epoch of six days: the registration's hex, or with
-    // a wss listener `direct=<hex>&wss=<its URL>`; the page takes the current epoch's). UDP 2.31.77.40:47930.
-    proverDirect: { registrations: {
-      3466: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6f7ae86c2e701185e9d931d82a0c4524032bf09b45041e3c8f5e628446c5c525d38d3be22a9fd1eeae96297ec36260d522480992177dead39526888fba1e35713",
-      3467: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b638d3be22a9fd1eeae96297ec36260d522480992177dead39526888fba1e35713c46fe5a8399109e22df013179f49f8f6db60401e5c36a5e543bcea031346d5f6",
-      3468: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6c46fe5a8399109e22df013179f49f8f6db60401e5c36a5e543bcea031346d5f6fe1a4f1c5ada92a6eec4559934a48c246666943c34f9dd6db0ec963c11a14ec7",
-      3469: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6fe1a4f1c5ada92a6eec4559934a48c246666943c34f9dd6db0ec963c11a14ec7d90be754ff2fb5344a96b07bafaaeb416f40705d0b685bbed0e59084545867a2",
-      3470: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6d90be754ff2fb5344a96b07bafaaeb416f40705d0b685bbed0e59084545867a29ea882c4abd7586b5a93e93b6f49c0859de432d611eb4e62220dfafab5cd1013",
-      3471: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b69ea882c4abd7586b5a93e93b6f49c0859de432d611eb4e62220dfafab5cd10138d7eb8192b93484a9e545460d4122761380c698d36de3b5db1ff5df23c0a5264",
-      3472: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b68d7eb8192b93484a9e545460d4122761380c698d36de3b5db1ff5df23c0a5264f967bbed4d5092934c09463f9e78a6e4e7ad98889ffccdcc0f0884cd5b50f98b",
-      3473: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6f967bbed4d5092934c09463f9e78a6e4e7ad98889ffccdcc0f0884cd5b50f98bf2a7c9cde7f6fac75de808be5f6c321103f2cbcb1cd0bb8c4c1f2f9a859fc773",
-      3474: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6f2a7c9cde7f6fac75de808be5f6c321103f2cbcb1cd0bb8c4c1f2f9a859fc773bf5f113a01bb1509ef7ad37d646cc01ac9584a14889090905967b16cdb8a4f0e",
-      3475: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6bf5f113a01bb1509ef7ad37d646cc01ac9584a14889090905967b16cdb8a4f0ee4e15e90d2c34d191a411528245d8b58b0edad852a73166ec9bc50988d8e2d7a",
-      3476: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6e4e15e90d2c34d191a411528245d8b58b0edad852a73166ec9bc50988d8e2d7a77c6c008b961d00de626c8804a752534abe2b6825ad351a697b7f4e74e6af0ab",
-      3477: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b677c6c008b961d00de626c8804a752534abe2b6825ad351a697b7f4e74e6af0abaafb279be38f10560155717e9c53d8ccd0b1de8aa323cecb1bf302e803430614",
-      3478: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6aafb279be38f10560155717e9c53d8ccd0b1de8aa323cecb1bf302e803430614214032c39a274e6c8948bf7c55d16753df0f79ede2105dbc4a5e1725cabcac23",
-      3479: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6214032c39a274e6c8948bf7c55d16753df0f79ede2105dbc4a5e1725cabcac23bc69938642c1fa7e40dc7b8ece178c9d7135e5def56a16b45c530a2129dcc52b",
-      3480: "021f4d28bb3af8c1e9f28ebcfcef4db6063beb7a81b6bc69938642c1fa7e40dc7b8ece178c9d7135e5def56a16b45c530a2129dcc52ba40dd83eaf42841a237f242a67b3409082c7e2aa15555049c4c212b9a7072f57",
-    } },
-    // The keeper on bb2: fills every OPEN attestation that accepts the bb2 seat and names the
-    // crates.io sentry below, and flags yanks and advisories (`pqtlsn-sol lockfile keep` and `lockfile watch`).
+    // That prover's direct WebTransport endpoint for seats in browser tabs (`[prover.direct]`,
+    // docs/RUNNING_A_PROVER.md): null while the devnet pool prover runs on hbox behind home NAT
+    // (browser-tab seats dial any pool prover with a public registration, or reach a local prover
+    // through the public GCP relay at 35.209.111.99:47970).
+    proverDirect: null,
+    // The keeper on hbox: fills every OPEN attestation that accepts the TDX or persvati seat and
+    // names the crates.io sentry below, and flags yanks and advisories (`pqtlsn-sol lockfile keep`
+    // and `lockfile watch`).
     keeper: "8quHEZ44AvCGT3dHB1uYHt9reFyEBbnM5z9xsKpxxuxU",
     // The crates.io sentry's admin (the deployer): the sentry is ["sentry", admin].
     sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
     osvSentry: "AM6Fr41eRJCmZdSw9ygWxmhFZjTUSLZdxb53QNG8tv6C",
     // The builders' wallet these devnet builds pay (SOL_PQTLSN_BUILDER).
     builder: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP",
-    // The test-DREGG drip (sol/apps/drip.mjs on bb2): 0.001 SOL sent to it earns 1,000 test DREGG,
+    // The test-DREGG drip (sol/apps/drip.mjs on hbox): 0.001 SOL sent to it earns 1,000 test DREGG,
     // once per wallet.
     drip: "FZ48JBFSQAnvpnmsinS2AHbDd8VjEZT4rDrpMsqVzexG",
   },

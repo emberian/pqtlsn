@@ -43,7 +43,7 @@ async function submitIx(payment, request) {
 const seatWords = (b) => {
   if (!b) return {};
   const w = b.seat ? { [b.seat]: "the payer's seat: one reading releases the payment" } : {};
-  for (const n of b.neutral) w[n] = !C.custom && C.name === "devnet" && n === C.services.seat ? "neutral: the project's devnet seat, on ember's machine bb2" : "neutral";
+  for (const n of b.neutral) w[n] = !C.custom && C.name === "devnet" && n === C.services.seat ? "neutral: the project's devnet attested seat (GCP Intel TDX)" : "neutral";
   return w;
 };
 
@@ -585,7 +585,7 @@ function provePanel(payment, b, url, ready) {
   const poolSeat = svc.seat && b.neutral.includes(svc.seat) && svc.seatServers?.includes(b.name);
   const devAccepted = !b.provers.length || b.provers.includes(svc.prover);
   if (C.name === "devnet" && !C.custom && svc.prover) box.append(h("div", { class: "card", "data-route": poolSeat && devAccepted ? "first" : "" }, h("b", {}, "On devnet: ask the project's prover"),
-    h("p", { class: "notice" }, `A pool request listing the devnet prover (${short(svc.prover)})${b.provers.length > 1 ? " first, then the payment's other listed provers," : ""} and the project's seat (${short(svc.seat)}). Both run on one machine of the project's author, whose operator could forge a reading alone. Fine for a trial; for a payment that matters, use a neutral seat neither party runs. Free on devnet: you pay transaction fees, and the request's rent returns when the page closes it.`),
+    h("p", { class: "notice" }, `A pool request listing the devnet prover (${short(svc.prover)})${b.provers.length > 1 ? " first, then the payment's other listed provers," : ""} and the project's attested seat (${short(svc.seat)}). Both are operated for the devnet trial; for a payment that matters, use a neutral seat neither party runs or pin an attested image and platform. Free on devnet: you pay transaction fees, and the request's rent returns when the page closes it.`),
     poolSeat && devAccepted ? h("button", { onclick: guard(() => poolProve(payment, b, checkUrl(), { seat: svc.seat, prover: svc.prover, proverFee: 0n, seatFee: 0n, devnet: true })), disabled: !ready }, "Ask the devnet prover")
       : h("p", { class: "dim" }, poolSeat ? `Not for this payment: it takes neutral readings only from ${b.provers.map(short).join(", ")}.` : `Not for this payment: it needs the project's seat as a neutral seat, and a server that seat serves (${(svc.seatServers || []).join(", ")}).`)));
   // (c) Your own prover through the bridge, for the queries it asks.
@@ -656,7 +656,7 @@ function tabPoolCard(payment, b, checkUrl, ready) {
   for (const i of [proverIn, regIn]) i.oninput = showGive;
   showGive();
   return h("div", { class: "card" }, h("b", {}, "A seat in a browser tab, served by a pool prover"),
-    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover on bb2; its registration is built in)" : ""}. The seat's tab dials the prover, which runs the session, commits the reading and earns the prover fee. You need no prover of your own. The prover cannot forge a reading the seat helped open: the seat is what you trust. The prover alone may commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the payment's other listed provers may.${b.images.length ? " An attested seat on a listed image counts as neutral: name its address." : ""}`),
+    h("p", { class: "notice" }, `A pool request naming the seat you choose and a pool prover with a public address${dev ? " (on devnet, the project's prover; its registration is built in)" : ""}. The seat's tab dials the prover, which runs the session, commits the reading and earns the prover fee. You need no prover of your own. The prover cannot forge a reading the seat helped open: the seat is what you trust. The prover alone may commit for ${L.request_consts.PROVER_WINDOW_SLOTS} slots; then the payment's other listed provers may.${b.images.length ? " An attested seat on a listed image counts as neutral: name its address." : ""}`),
     h("div", { class: "row" }, h("label", {}, "seat ", seatSel), h("label", {}, "prover fee (DREGG) ", feeIn), h("label", {}, "seat fee (DREGG) ", seatFeeIn)),
     h("div", { class: "row" }, h("label", {}, "pool prover ", proverIn)), h("div", { class: "row" }, h("label", {}, "its registration ", regIn)),
     h("p", {}, "Give the seat's holder this registration. They paste it into their seat tab (the one holding the seat's keys) and press Serve; the tab then serves every open request that lists the seat. For a seat not yet made, the link opens the seat page with it filled in:"), give,

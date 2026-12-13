@@ -57,7 +57,7 @@ const flagWhy = (f) => (f.kind === "ADVISORY" ? `ADVISORY ${f.id || "(no id)"}: 
 const howAccepted = (t, rd) => (t.seats.includes(rd.seat) ? "listed" : rd.attested ? `attested, image ${rd.attested.image.slice(0, 12)}… on platform ${rd.attested.platform.slice(0, 12)}…, as machine ${rd.attested.machine.slice(0, 12)}…` : "not accepted");
 
 /** The seats this site knows, in words (anything else is shown by address alone). */
-const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? { [C.services.seat]: "the project's devnet seat, on ember's machine bb2" } : {});
+const seatLabel = () => (!C.custom && C.name === "devnet" && C.services.seat ? { [C.services.seat]: "the project's devnet attested seat (GCP Intel TDX)" } : {});
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 

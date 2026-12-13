@@ -287,8 +287,8 @@ test("watchtower: an attestation naming another seat and sentry gets no project 
       for (const a of Array.isArray(result) ? result : result.value) {
         const d = Buffer.from(a.account.data[0], "base64");
         // The accepted seats are the account's last bytes (the accept list, sol/wire/src/accept.rs): the
-        // last place the project's seat appears (each entry's counted seat comes before it).
-        const seatAt = d.lastIndexOf(Buffer.from(b58decode(DEV.seat)));
+        // last place the tape attestation's seat appears (each entry's counted seat comes before it).
+        const seatAt = d.lastIndexOf(Buffer.from(b58decode("2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs")));
         assert.ok(seatAt > 0, "the attestation lists the project's seat");
         d.set(b58decode(ATTACKER_SEAT), seatAt);
         d.set(b58decode(ATTACKER), at("SENTRY"));
@@ -420,7 +420,7 @@ test("the seat tab: a link's program= is never the program it signs for; a custo
 
 const DEV = { sol: "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb", escrow: "33xxZQhFCBv5EnBXLndKUkwqqBp2dHAtTcQK7nt3wTgT", sentry: "9Lr7roZLtrFMox8ryiiAb8Zm9VQdgejm9E76hBgGQq1P",
   lockfile: "3APsKsVfativarp96qeeGXC9GBB9A72pJfcVNQgXSnYX", mint: "3UMgqvvbR6HXDk5fB8heTz9KEYr8vYosNgbNtZHUesca", genesis: "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG",
-  seat: "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
+  seat: "H5NAcYMNaEGNAsjjM5TMKVfrkZwreSu4tcSnuDf6bE5o", prover: "9jCYhUZSQg3PJha4Bh5r9QgfcdNiLquG2s3R5oFuYZcn", sentryAdmin: "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP" };
 const TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", LOADER = "BPFLoaderUpgradeab1e11111111111111111111111", SYSTEM = "11111111111111111111111111111111";
 const SLOT = 400_000_000;
 const addrOf = (n) => b58(new Uint8Array(32).fill(n));

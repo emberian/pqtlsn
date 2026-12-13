@@ -14,10 +14,6 @@ builder = "4zrxtw5c4oPLpuTQbLYjRCXFUudvFCNNjzR9LqVQvEwP"
 [devnet.programs]
 base = "FHrPFENUxLeYf6a1DSuqmaQ5p3LVcfb4seokk3JHYXXb"
 
-[devnet.seats.bb2]
-account = "2YTP2FDVgDVo3pigKxkcu7KUjda1WqkrioXL1N8apwCs"
-tcp = "2.31.77.40:47910"
-
 [devnet.seats.persvati]
 account = "DHqPouMbvRGCRBxnqp6yAJTqrz4hoWbxZGpbkvvQSzMn"
 tcp = "192.168.50.120:47920"
@@ -27,11 +23,6 @@ tcp = "192.168.50.120:47920"
 owners = ["5Kiu1Zv6KgLQ1jJn6cvAb292h23tz2WX3GZ4VyX67K8B"]
 # The TDX seat's platform (c4-standard-2): its collateral is checked even while no seat of the owner is up.
 fmspc = ["20a06d080000"]
-
-[[devnet.status.wallet]]
-name = "bb2 seat owner"
-address = "4L2m9w6m5QmNZv3XgRKiNKLBgNXPXQYv8pZfmeKBRwBo"
-min_sol = 0.05
 
 [[devnet.status.wallet]]
 name = "persvati seat owner"
