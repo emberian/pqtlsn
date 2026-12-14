@@ -132,6 +132,19 @@ test("a cold load of the overview stays within its call budget, and a reload ask
   }
 });
 
+test("the overview shows nothing under a list that fits on one page", { skip: NO_PW || noTape("devnet-overview.json"), timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open("", "devnet-overview.json");
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /Requests \(0 open accounts\)/);
+    assert.match(text, /Seats \(3\)/);
+    assert.doesNotMatch(text, /null/, "no list is followed by the word null");
+  } finally {
+    await done();
+  }
+});
+
 test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW || noTape(CLOSED.tape), timeout: 300000 }, async () => {
   const { page, text, errors, unrecorded, calls, sigsOf, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
   try {

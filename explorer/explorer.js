@@ -153,7 +153,7 @@ async function requestAccounts(addrs = null) {
 }
 const PAGE = 25;
 /** A link to the next page of a list, when there is one. */
-const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : null);
+const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : "");
 
 async function slotNow() {
   await ctx.rpc.slotTime();
