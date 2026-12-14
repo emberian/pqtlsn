@@ -267,11 +267,11 @@ posted until the view shows it finalized (again every 20 s until then: a post on
 or until the release end passes.
 
 **Two windows, both in slots.** When the seat endorses, it signs a commit-by slot: the finalized slot it reads plus
-a commit window sized to the upload of the records it endorsed (`chain::commit_window`: 168 slots, about 67 s, for
-one small record; 888 for a full buffer; `DESIGN.md` §3), or the request's deadline if that comes first. The program takes the commitment only strictly before that slot. The seat waits for it, the token kept,
+a commit window sized to the upload of the records it endorsed (`chain::commit_window`: 399 slots, at least 60 s, for
+one small record; 1,587 for the largest, `MAX_COMMIT_WINDOW_SLOTS`; `DESIGN.md` §3), or the request's deadline if that comes first. The program takes the commitment only strictly before that slot. The seat waits for it, the token kept,
 reading the finalized slot first and the account after it, and gives up only once a slot at or past the commit-by
 slot was final before an account read that does not hold the commitment. A read that fails teaches it nothing: it
-reads again. Its release can then land until the release end, the commit-by slot plus 600
+reads again. Its release can then land until the release end, the commit-by slot plus 1,632
 (`RELEASE_WINDOW_SLOTS`), whenever in its bound the prover committed. A seat does not endorse when its key would
 expire before that release end. A commitment the program takes is therefore one your seat was still waiting for;
 under the authenticated engine, a commitment your seat does not release by the release end is logged against it,

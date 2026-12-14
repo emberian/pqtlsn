@@ -127,9 +127,10 @@ another link key is another seat at another address.
   sessions only admission slots, a delay.
 - The prover keeps the seat account's link key only if the seat's address opens to it (`chain::opened_link_key`).
   The address is the program-derived address (under the program the prover is configured with) of
-  `Keccak("sol-pqtlsn/seat/v2" ‖ owner ‖ genesis ‖ first Jorts key ‖ first expiry ‖ link-key hash)`, and the program
-  creates a live seat only there. The first key and expiry are the account's own until the seat rotates its key or
-  lowers its expiry; after that they come from the `CreateSeat` in the seat's oldest transaction.
+  `Keccak("sol-pqtlsn/seat/v3" ‖ owner ‖ genesis ‖ first Jorts key ‖ first expiry ‖ link-key hash ‖ height)`
+  (`account::seat::digest`), and the program creates a live seat only there. The account keeps its first key and
+  expiry after the seat rotates its key or lowers its expiry (`FIRST_PK_SEED`, `FIRST_EXPIRY`), so it opens its own
+  address (`account::seat::opening`).
 - So a self-proving user's seat key rests on the address they typed: `pqtlsn-sol ask --seat <address>` creates the
   request listing it, refuses a request read back listing any other, and runs only with the key that address opens
   to. A pool daemon dials only seats its operator configured.
