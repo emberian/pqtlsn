@@ -30,8 +30,11 @@
 //! Access to the socket: it is created `0600` inside a directory that must belong to the signer's
 //! user and must not be group- or world-writable. On Linux the signer also reads the connecting
 //! process's uid from the kernel (`SO_PEERCRED`, through `rustix`) and serves only the uids it was
-//! given; the client checks the signer's uid the same way. Other Unix systems rely on the file
-//! permissions alone (there is no safe `getpeereid` binding in the workspace's dependencies).
+//! given; the client checks the signer's uid the same way. Connecting needs write permission on the
+//! socket, so when it is given another user's uid the socket is `0666` and that check is the guard.
+//! Other Unix systems rely on the file permissions alone (there is no safe `getpeereid` binding in
+//! the workspace's dependencies): there the socket stays `0600`, and a signer asked to serve another
+//! user's uid refuses to start rather than open the socket to everyone.
 
 use crate::error::{MpcError, Result};
 use crate::quorum::SignedMessage;
@@ -42,7 +45,7 @@ use pqtlsn_crypto::{hex, parse_hex_array};
 use pqtlsn_wire::statement::MLDSA_CONTEXT;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -102,8 +105,8 @@ fn unix_now() -> u64 {
 
 impl Signer {
     /// A signer for `key`. With `journal`, every statement signature is appended to that file
-    /// (`unix-time statement sid-hex digest-hex` per line), and the sessions already in it are
-    /// never signed for again.
+    /// (`unix-time statement sid-hex digest-hex` per line; created `0600`), and the sessions already
+    /// in it are never signed for again.
     pub fn new(key: mldsa::SigningKey, policy: SignerPolicy, journal: Option<&Path>) -> std::io::Result<Self> {
         let mut signed = HashMap::new();
         let file = match journal {
@@ -114,7 +117,7 @@ impl Signer {
                 // lives, and read only once held: two signers on one journal would each admit a
                 // different statement for one session (review K6).
                 let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "signer journal");
-                let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).open(p)?;
+                let mut f = std::fs::OpenOptions::new().create(true).read(true).append(true).mode(0o600).open(p)?;
                 f.try_lock().map_err(|_| std::io::Error::new(std::io::ErrorKind::WouldBlock, "signer journal: held by another signer"))?;
                 let mut text = String::new();
                 f.read_to_string(&mut text)?;
@@ -267,30 +270,56 @@ pub fn my_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
 
-/// Bind the signer's socket at `path`: its directory must belong to this user and not be group- or
-/// world-writable; the socket is `0600`. A stale socket of ours is replaced; anything else at the
-/// path is an error.
-pub fn bind_socket(path: &Path) -> std::io::Result<UnixListener> {
+/// Bind the signer's socket at `path` for the uids [`serve_signer`] will serve: its directory must
+/// belong to this user and not be group- or world-writable; the socket is `0600`, or on Linux
+/// `0666` when `allowed_uids` names another user (the peer's uid is the check there). Elsewhere a
+/// list naming another user is an error: nothing would check the peer. A stale socket of ours is
+/// replaced; anything else at the path is an error.
+pub fn bind_socket(path: &Path, allowed_uids: &[u32]) -> std::io::Result<UnixListener> {
+    let others = allowed_uids.iter().any(|&u| u != my_uid());
+    if others && !cfg!(target_os = "linux") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "serving another user's uid needs Linux: here the socket's mode is the only check, and 0600 keeps that user out",
+        ));
+    }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let meta = std::fs::metadata(dir)?;
-    if meta.uid() != my_uid() || meta.mode() & 0o022 != 0 {
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the socket path names no file"))?;
+    // On Linux the directory is opened once and every later step goes through that descriptor: the
+    // directory checked is the one the socket is bound, restricted and published in, even if a path
+    // above it is swapped meanwhile (a `0666` restriction must not land on another file of ours).
+    #[cfg(target_os = "linux")]
+    let pinned = rustix::fs::open(dir, rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC, rustix::fs::Mode::empty())?;
+    #[cfg(target_os = "linux")]
+    let (base, owner, mode) = {
+        use std::os::fd::AsRawFd;
+        let st = rustix::fs::fstat(&pinned)?;
+        (PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd())), st.st_uid, st.st_mode)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (base, owner, mode) = {
+        let meta = std::fs::metadata(dir)?;
+        (dir.to_path_buf(), meta.uid(), meta.mode())
+    };
+    if owner != my_uid() || mode & 0o022 != 0 {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "the socket directory must be ours and not group- or world-writable"));
     }
-    if let Ok(m) = std::fs::symlink_metadata(path) {
+    let at = base.join(name);
+    if let Ok(m) = std::fs::symlink_metadata(&at) {
         use std::os::unix::fs::FileTypeExt;
         if !m.file_type().is_socket() || m.uid() != my_uid() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "something other than our socket is at the path"));
         }
-        if UnixStream::connect(path).is_ok() {
+        if UnixStream::connect(&at).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "a signer is already serving this socket"));
         }
-        std::fs::remove_file(path)?;
+        std::fs::remove_file(&at)?;
     }
     // Bind under a fresh name, restrict it, then move it into place.
-    let staging: PathBuf = dir.join(format!(".s{}", hex(&Prg::from_os().bytes(6))));
+    let staging: PathBuf = base.join(format!(".s{}", hex(&Prg::from_os().bytes(6))));
     let listener = UnixListener::bind(&staging)?;
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&staging, path)?;
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(if others { 0o666 } else { 0o600 }))?;
+    std::fs::rename(&staging, &at)?;
     Ok(listener)
 }
 
@@ -302,8 +331,12 @@ pub fn serve_signer(listener: &UnixListener, signer: &Arc<Signer>, allowed_uids:
     let live = Arc::new(AtomicUsize::new(0));
     for conn in listener.incoming() {
         let Ok(mut s) = conn else { continue };
-        if peer_uid(&s).is_some_and(|u| !allowed_uids.contains(&u)) {
-            continue;
+        // On Linux the peer's uid is the guard (a socket for another user is `0666`): a connection
+        // whose uid the kernel does not give is not served either.
+        match peer_uid(&s) {
+            Some(u) if !allowed_uids.contains(&u) => continue,
+            None if cfg!(target_os = "linux") => continue,
+            _ => {}
         }
         if live.fetch_add(1, Ordering::SeqCst) >= max_connections {
             live.fetch_sub(1, Ordering::SeqCst);
@@ -470,9 +503,9 @@ mod tests {
         let key = mldsa::SigningKey::from_seed(&[3; 32]);
         let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
         let signer = Arc::new(Signer::new(key, policy.clone(), Some(&journal)).unwrap());
-        let listener = bind_socket(&sock).unwrap();
-        assert_eq!(std::fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
         let me = my_uid();
+        let listener = bind_socket(&sock, &[me]).unwrap();
+        assert_eq!(std::fs::metadata(&sock).unwrap().mode() & 0o777, 0o600);
         let s2 = signer.clone();
         std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
         let remote = RemoteSigner::connect(&sock, me).unwrap();
@@ -549,8 +582,8 @@ mod tests {
         let sock = d.join("signer.sock");
         let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
         let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_extension(Arc::new(Echo)));
-        let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
+        let listener = bind_socket(&sock, &[me]).unwrap();
         let s2 = signer.clone();
         std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
         let remote = RemoteSigner::connect(&sock, me).unwrap();
@@ -573,15 +606,15 @@ mod tests {
     fn the_socket_and_the_rate_are_guarded() {
         let d = dir("guard");
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(bind_socket(&d.join("s")).is_err());
+        let me = my_uid();
+        assert!(bind_socket(&d.join("s"), &[me]).is_err());
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let l = bind_socket(&d.join("s")).unwrap();
+        let l = bind_socket(&d.join("s"), &[me]).unwrap();
         let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), SignerPolicy::default(), None).unwrap());
         let s2 = signer.clone();
-        let me = my_uid();
         std::thread::spawn(move || serve_signer(&l, &s2, &[me], 8));
         let _ = RemoteSigner::connect(&d.join("s"), me).unwrap();
-        assert!(bind_socket(&d.join("s")).is_err(), "a live signer's socket is not replaced");
+        assert!(bind_socket(&d.join("s"), &[me]).is_err(), "a live signer's socket is not replaced");
 
         let capped =
             Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), SignerPolicy { statements_per_minute: 2, ..SignerPolicy::default() }, None).unwrap();
@@ -590,6 +623,56 @@ mod tests {
             capped.decide(&message(sid, &statement("x", now, 1)), MLDSA_CONTEXT).unwrap();
         }
         assert_eq!(capped.decide(&message(9, &statement("x", now, 1)), MLDSA_CONTEXT), Err(MpcError::Refused("statement rate limit")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `--allow-uid`: connecting needs write permission on the socket, so on Linux a socket that
+    /// serves another user is `0666` (the kernel refused that user at `connect` while it was
+    /// `0600`), and the peer's uid decides: a uid off the list reaches the socket and the signer
+    /// closes it. A socket for this user alone stays `0600`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_socket_for_another_uid_is_open_to_connect_and_the_signer_decides() {
+        let d = dir("allow");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().mode() & 0o777;
+        let me = my_uid();
+        let other = me.wrapping_add(1);
+        let _ours = bind_socket(&d.join("a"), &[me]).unwrap();
+        assert_eq!(mode(&d.join("a")), 0o600);
+        let l = bind_socket(&d.join("b"), &[me, other]).unwrap();
+        assert_eq!(mode(&d.join("b")), 0o666);
+        drop(l);
+        let l = bind_socket(&d.join("b"), &[other]).unwrap();
+        let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[4; 32]), SignerPolicy::default(), None).unwrap());
+        std::thread::spawn(move || serve_signer(&l, &signer, &[other], 8));
+        let e = RemoteSigner::connect(&d.join("b"), me).err().expect("a uid off the list is not served");
+        assert!(matches!(e, MpcError::Io { what: "writing to the signer" | "reading the signer's answer", .. }), "{e:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Off Linux nothing checks the peer's uid, so a signer asked to serve another user does not
+    /// start: no socket is bound, rather than one open to every user or one that user cannot reach.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_a_socket_for_another_uid_is_refused() {
+        let d = dir("allow-off-linux");
+        let me = my_uid();
+        let e = bind_socket(&d.join("s"), &[me, me.wrapping_add(1)]).err().expect("refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+        assert!(std::fs::symlink_metadata(d.join("s")).is_err(), "nothing is left at the path");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "no staging socket either");
+        let _ours = bind_socket(&d.join("t"), &[me]).unwrap();
+        assert_eq!(std::fs::metadata(d.join("t")).unwrap().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The statement journal is the signer's own: created `0600`, not as the umask leaves it.
+    #[test]
+    fn the_statement_journal_is_created_owner_only() {
+        let d = dir("journal-mode");
+        let journal = d.join("journal");
+        drop(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), Some(&journal)).unwrap());
+        assert_eq!(std::fs::metadata(&journal).unwrap().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
