@@ -1018,6 +1018,22 @@ fn json_extra() {
         "magic",
         format!("{{\"seat\":{},\"request\":{},\"key\":{}}}", s8(&st::MAGIC), s8(&rq::MAGIC), s8(&pqtlsn_sol_wire::account::key::MAGIC)),
     );
+    // The program's TDX attestation accounts: named by the explorer, not decoded.
+    {
+        use pqtlsn_sol_wire::attest::{attestation, buffer, ca, crl, qe, tcb};
+        json_member(
+            "attest_magic",
+            format!(
+                "{{\"attestation\":{},\"ca\":{},\"crl\":{},\"buffer\":{},\"tcb\":{},\"qe\":{}}}",
+                s8(&attestation::MAGIC),
+                s8(&ca::MAGIC),
+                s8(&crl::MAGIC),
+                s8(&buffer::MAGIC),
+                s8(&tcb::MAGIC),
+                s8(&qe::MAGIC)
+            ),
+        );
+    }
     json_member(
         "seat_consts",
         json_ints(&[
