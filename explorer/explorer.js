@@ -153,7 +153,7 @@ async function requestAccounts(addrs = null) {
 }
 const PAGE = 25;
 /** A link to the next page of a list, when there is one. */
-const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : null);
+const nextPage = (route, at, total) => (at + PAGE < total ? h("p", {}, link(route, `next ${Math.min(PAGE, total - at - PAGE)} of ${total} →`)) : "");
 
 async function slotNow() {
   await ctx.rpc.slotTime();
@@ -285,6 +285,8 @@ async function viewOverview(out, show, alive, only = null, at = 0) {
   const what = (m) => {
     const named = Object.entries(M).find(([, v]) => v === m);
     if (named) return [named[0].replace("_", " "), ""];
+    const attest = Object.entries(L.L.attest_magic ?? {}).find(([, v]) => v === m);
+    if (attest) return [`attest::${attest[0]}: the program's TDX attestation account, not decoded by this page`, "dim"];
     return [`unknown layout${m.slice(0, 7) === M.request.slice(0, 7) || m.slice(0, 7) === M.seat.slice(0, 7) ? " v" + m[7] : ""}: not decoded (a build these layouts do not describe wrote it)`, "warn"];
   };
   out.append(h("h2", {}, "Accounts by layout"), table(["magic", "accounts", "what"], [...counts].sort().map(([m, n]) => { const [w, cls] = what(m); return h("tr", {}, h("td", {}, m), h("td", {}, n), h("td", { class: cls }, w)); })));
@@ -1106,8 +1108,10 @@ async function viewSentry(out, show) {
 
 function viewLayouts(out) {
   const L = ctx.L.L;
-  out.append(h("h2", {}, "The layouts this page decodes"), h("p", { class: "notice" }, "Generated from the wire crate by ", h("code", {}, L.generator), ". An account whose magic is not one of these is shown as an unknown layout, never decoded."),
-    kv(Object.entries(L.magic).map(([k, v]) => [k, v])));
+  out.append(h("h2", {}, "The layouts this page decodes"), h("p", { class: "notice" }, "Generated from the wire crate by ", h("code", {}, L.generator), ". An account whose magic is neither one of these nor one of the attestation accounts named below is shown as an unknown layout, never decoded."),
+    kv(Object.entries(L.magic).map(([k, v]) => [k, v])),
+    h("p", { class: "notice" }, "Named, never decoded: the program's TDX attestation accounts (", h("code", {}, "pqtlsn_sol_wire::attest"), ")."),
+    kv(Object.entries(L.attest_magic ?? {}).map(([k, v]) => [`attest::${k}`, v])));
   for (const t of ["seat", "request_head", STATEMENT_TABLES.shared, STATEMENT_TABLES.resumed, "admission_block", "seat_endorsement_message", "buffer_endorsement", "query"]) {
     out.append(h("h3", {}, L[t].title, ` (${L[t].len} bytes)`), table(["offset", "bytes", "field", "type"], L[t].fields.map((f) => h("tr", {}, h("td", {}, f.at), h("td", {}, f.len), h("td", {}, f.name), h("td", {}, f.ty)))));
   }

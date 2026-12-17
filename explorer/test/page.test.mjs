@@ -132,6 +132,44 @@ test("a cold load of the overview stays within its call budget, and a reload ask
   }
 });
 
+test("the overview shows nothing under a list that fits on one page", { skip: NO_PW || (LIVE && "replay only") || noTape("devnet-overview.json"), timeout: 300000 }, async () => {
+  const { text, errors, unrecorded, done } = await open("", "devnet-overview.json");
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    assert.match(text, /Requests \(0 open accounts\)/);
+    assert.match(text, /Seats \(3\)/);
+    assert.doesNotMatch(text, /null/, "no list is followed by the word null");
+  } finally {
+    await done();
+  }
+});
+
+test("the overview names every account kind of the deployment it reads, decoding only those it has a layout for", { skip: NO_PW || (LIVE && "replay only") || noTape("devnet-overview.json"), timeout: 300000 }, async () => {
+  const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
+  // The attestation accounts in the recording, by their names in `pqtlsn_sol_wire::attest` (written out here, not read
+  // from layouts.json, so a generator that swapped two names fails).
+  const ATTEST = { PQSLATT4: "attestation", PQSLTCA1: "ca", PQSLCRL1: "crl", PQSLTCB2: "tcb", PQSLQEI2: "qe" };
+  const { page, errors, unrecorded, done } = await open("", "devnet-overview.json");
+  try {
+    assert.deepEqual(unrecorded, []);
+    assert.deepEqual(errors, []);
+    // "Accounts by layout": magic, count, what the page makes of it.
+    const rows = (await page.$$eval("tr", (trs) => trs.map((tr) => [...tr.cells].map((c) => [c.textContent, c.className]))))
+      .filter((r) => r.length === 3 && /^PQSL/.test(r[0][0])).map(([[m], , [what, cls]]) => ({ m, what, cls }));
+    assert.ok(rows.some((r) => r.m === "PQSLATT4"), `the recording holds an attestation record: ${rows.map((r) => r.m)}`);
+    for (const { m, what, cls } of rows) {
+      assert.doesNotMatch(what, /unknown layout/, `${m}: the deployment's own build wrote it`);
+      assert.notEqual(cls, "warn", `${m}: ${what}`);
+      if (!Object.values(L.magic).includes(m)) assert.match(what, /not decoded/, `${m}: named, not decoded`);
+      if (m in ATTEST) assert.ok(what.startsWith(`attest::${ATTEST[m]}:`), `${m}: named as attest::${ATTEST[m]}, not ${what}`);
+    }
+    for (const m of Object.keys(ATTEST)) assert.ok(rows.some((r) => r.m === m), `the recording's ${m} accounts are listed`);
+  } finally {
+    await done();
+  }
+});
+
 test("a closed devnet request's response is opened from its transactions, every check passing", { skip: NO_PW || noTape(CLOSED.tape), timeout: 300000 }, async () => {
   const { page, text, errors, unrecorded, calls, sigsOf, done } = await open(`request/${CLOSED.request}`, CLOSED.tape);
   try {
