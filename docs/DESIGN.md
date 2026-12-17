@@ -310,7 +310,7 @@ written as a number where it is defined, and a test holds it to its derivation.
 | `OPEN_GRACE`, `CLOSE_GRACE` | 576,000 | a day | 34.4 h | program; anyone who opens or closes for rent |
 | `MAX_DEADLINE_SLOTS` | 52,560,000 | a year at the slowest slot (an escrow locked a year at most) | 131 days | program (`CreateRequest`); a requester's longest deadline |
 | `COMMIT_BASE` | 75 | finality + 6.4 s of reads after the endorsement | 16 s | seats (the commit-by slot they sign), provers |
-| `WAVE_SLOTS`, `LAND_SLOTS` | 54, 54 | finality + 3.2 s a wave; one 8 s resend to land `Commit` | 12 s | seats and provers: a small response's commit window 291 slots, the largest 1,587 (`MAX_COMMIT_WINDOW_SLOTS`) |
+| `WAVE_SLOTS`, `LAND_SLOTS` | 54, 54 | finality + 3.2 s a wave; one 8 s resend to land `Commit` | 12 s | seats and provers: a small response's commit window 399 slots, the largest 1,587 (`MAX_COMMIT_WINDOW_SLOTS`) |
 | `STATEMENT_SKEW` | 1,073 s | 120 s + the largest commit window at the slowest slot | | program (`Commit`'s `STALE`): a statement's time is the cluster's to within it |
 | `SESSION_SLOTS`, `REQUEST_SLOTS` | 400, 7 | a cold session 60 s; one request a second | 86 s | provers start no session nearer the deadline; requesters' default deadline (a request of the default limits: 8,361 slots, 30 min at 215 ms) |
 | `DAY_SLOTS` | 576,000 | a day | 34.4 h | an attested seat's shortest key lifetime, the applications' "a day" windows |
@@ -340,8 +340,9 @@ seat ends its wait at the commitment.
     `f` it read when it endorsed and the commit window for the `n` bytes it endorsed,
     `W_c(n) = COMMIT_BASE + slots_for_upload(n)` (`pqtlsn_sol_seat::chain::commit_window`): 75 slots for finality and
     the endorsement's way to the prover, then twice the prover's upload plan, 54 slots for each wave of writes after
-    the first (a finalized wait and a margin) and 54 to land the last ("Time on the chain", §2). That is 291 slots (at
-    least 43 s; 62 s at 215 ms) for one small record and 1,587 for the most a `Commit` takes (the largest limit and the
+    the first (a finalized wait and a margin) and 54 to land the last ("Time on the chain", §2). That is 399 slots (at
+    least 60 s; 86 s at 215 ms: three waves, as `upload` plans the 1,028-byte endorsement and the 452-byte `Commit`
+    in legacy transactions) for one small record and 1,587 for the most a `Commit` takes (the largest limit and the
     record that crosses it). A small response's window is tight, so a failed attempt costs little time.
 
   The prover puts `lock ‖ commit_by ‖ signature` (1,028 bytes: the signature field is 988, a shorter key's

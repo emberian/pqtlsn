@@ -641,7 +641,7 @@ pub const CONCURRENT_PUZZLE_BITS: u8 = 3;
 ///   counted against its key's failure budget.
 /// * **A prover that endorses and stalls**: every other prover is refused at its hello with
 ///   [`REQUEST_ENDORSED`] and the slot c, at this seat only, for at most one commit window
-///   ([`commit_window`] of its response: 291 slots, about 62 s on mainnet-beta, for one small
+///   ([`commit_window`] of its response: 399 slots, about 86 s on mainnet-beta, for one small
 ///   record; [`request::MAX_COMMIT_WINDOW_SLOTS`] for the largest buffer). The request's other
 ///   listed seats are not held. A key that endorses and stalls again must win the next race at c
 ///   with a whole session; each time it costs that key a session and its failure budget a failure.
@@ -1677,7 +1677,7 @@ pub const COMMIT_BASE: u64 = 75;
 /// Slots a seat's endorsement gives the prover to land the commitment of `records_len` bytes of
 /// response records: [`COMMIT_BASE`] and the upload's own [`crate::commit::slots_for_upload`]. The
 /// commit-by slot it signs is `min(finalized slot + commit_window, deadline)` ([`commit_by`]), and
-/// `Commit` lands strictly before it. One small record: 291 slots, at least 43 s (62 s at the
+/// `Commit` lands strictly before it. One small record: 399 slots, at least 60 s (86 s at the
 /// 215 ms measured on mainnet-beta); the largest buffer: [`request::MAX_COMMIT_WINDOW_SLOTS`],
 /// which the program's statement skew ([`request::STATEMENT_SKEW`]) covers. A prover's client
 /// sizes its default deadline from the same numbers.

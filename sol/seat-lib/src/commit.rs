@@ -631,10 +631,11 @@ mod tests {
             assert!(window >= last, "{len} bytes: never shorter for more bytes");
             last = window;
         }
-        // Legacy: the 1,028-byte endorsement and the `Commit` never fit one transaction beside the
-        // buffer's creation, so even one small record is two waves.
-        assert_eq!((upload_waves(22), commit_window(22)), (2, COMMIT_BASE + 2 * (WAVE_SLOTS + LAND_SLOTS)));
-        assert_eq!(commit_window(22), 291);
+        // Legacy: the 1,028-byte endorsement and the `Commit` (a 387-byte statement since
+        // `pqtlsn/statement` v2 carries `cats_commit`) never fit one transaction beside the buffer's
+        // creation or each other, so even one small record is three waves.
+        assert_eq!((upload_waves(22), commit_window(22)), (3, COMMIT_BASE + 3 * (WAVE_SLOTS + LAND_SLOTS)));
+        assert_eq!(commit_window(22), 399);
         assert_eq!((upload_waves(rq::MAX_COMMITTED as usize), commit_window(rq::MAX_COMMITTED as usize)), (14, rq::MAX_COMMIT_WINDOW_SLOTS));
     }
 
