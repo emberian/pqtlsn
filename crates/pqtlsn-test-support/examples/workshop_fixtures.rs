@@ -8,7 +8,8 @@
 //!
 //! writes `<name>.pqtlsn`, `<name>.pins.hex` (SHA3-256 of each seat key, one per line) and
 //! `<name>.root.der` (the session's test root) for `witnessed-call`, `zktls-oracle-price`,
-//! `zktls-oracle-quote`, `fiat-payment`, `otc-quote` and `web-owner`, or only `name`. Each run makes new
+//! `zktls-oracle-quote`, `fiat-payment`, `otc-quote`, `web-owner`, `gate-github-user` and
+//! `gate-dns-origin`, or only `name`. Each run makes new
 //! keys, roots and randomness: the signatures, the seat keys and pins, the root, the session id,
 //! the hellos, the transcript, every traffic secret and so every ciphertext byte and commitment differ
 //! from run to run. What a run reproduces: each statement's kind, engine, binding, split, seats and
@@ -33,6 +34,13 @@
 //! The receipt discloses both traffic secrets; `CATS_0` is attested by the statement's
 //! `cats_commit` (pqtlsn-receipt/6).
 //!
+//! The two gate fixtures are what the workshop's dsig-dark-coord release gates read: each statement's
+//! `context` is the claimant's one-time `eph_root` ([`context`] of the fixture's name).
+//! `gate-github-user` is `GET /user` on `api.github.com` with a private bearer token, answered with
+//! a JSON `login` of `emberian`; `gate-dns-origin` is `GET /.well-known/dregg-gate.json` on
+//! `alice.test`, answered with a JSON `eph_root` stating that context in lowercase hex. Both are
+//! three-seat quorum sessions with threshold 2.
+//!
 use pqtlsn_crypto::keccak::sha3_256;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::notarize::{notarize, Request, Timing};
@@ -49,6 +57,12 @@ const CREDENTIAL: &str = "sk-ant-api03-witnessed-call-placeholder00-000000000000
 fn unhex(s: &str) -> Vec<u8> {
     let s = s.trim();
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// The 32-byte `context` a fixture's statement carries: SHA3-256 of
+/// `dregg-winter-workshop/pqtlsn-fixture/<name>`.
+fn context(name: &str) -> [u8; 32] {
+    sha3_256(format!("dregg-winter-workshop/pqtlsn-fixture/{name}").as_bytes())
 }
 
 fn hex(b: &[u8]) -> String {
@@ -155,7 +169,7 @@ fn fixture(dir: &std::path::Path, s: Spec<'_>) {
     let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, s.mode);
     cfg.engine = Engine::Authenticated;
     cfg.max_request_len = s.request.len();
-    cfg.context = sha3_256(format!("dregg-winter-workshop/pqtlsn-fixture/{}", s.name).as_bytes());
+    cfg.context = context(s.name);
     let t0 = std::time::Instant::now();
     let mut session = Session::new(cfg, policy).expect("session");
     let shape = if s.records == 1 { server::Shape::Bytes(http) } else { server::Shape::Cut { http, records: s.records } };
@@ -294,7 +308,16 @@ fn reproducible(dir: &std::path::Path, name: &str) -> String {
     )
 }
 
-const NAMES: [&str; 6] = ["witnessed-call", "zktls-oracle-price", "zktls-oracle-quote", "fiat-payment", "otc-quote", "web-owner"];
+const NAMES: [&str; 8] = [
+    "witnessed-call",
+    "zktls-oracle-price",
+    "zktls-oracle-quote",
+    "fiat-payment",
+    "otc-quote",
+    "web-owner",
+    "gate-github-user",
+    "gate-dns-origin",
+];
 
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("compare") {
@@ -456,4 +479,48 @@ fn main() {
             },
         );
     }
+    if want("gate-github-user") {
+        let request = b"GET /user HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: Bearer gho_gatePlaceholderToken0000000000000000\r\nUser-Agent: dregg-gate\r\nAccept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nConnection: close\r\n\r\n".to_vec();
+        let private = ranges(&request, &[b"gho_gatePlaceholderToken0000000000000000"]);
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nServer: github.com\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: private, max-age=60, s-maxage=60\r\nX-GitHub-Media-Type: github.v3; format=json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            GITHUB_USER.len(),
+            GITHUB_USER
+        )
+        .into_bytes();
+        fixture(
+            &dir,
+            Spec {
+                name: "gate-github-user",
+                host: "api.github.com",
+                mode: Mode::Quorum { seats: 3, threshold: 2 },
+                request,
+                private,
+                http,
+                records: 1,
+                disclose: Disclose { response: true, request: true },
+            },
+        );
+    }
+    if want("gate-dns-origin") {
+        let request = b"GET /.well-known/dregg-gate.json HTTP/1.1\r\nHost: alice.test\r\nConnection: close\r\n\r\n".to_vec();
+        let http = closing(&format!(r#"{{"eph_root":"{}"}}"#, hex(&context("gate-dns-origin"))));
+        fixture(
+            &dir,
+            Spec {
+                name: "gate-dns-origin",
+                host: "alice.test",
+                mode: Mode::Quorum { seats: 3, threshold: 2 },
+                request,
+                private: vec![],
+                http,
+                records: 1,
+                disclose: Disclose { response: true, request: true },
+            },
+        );
+    }
 }
+
+/// The `GET /user` answer of the GitHub fixture: the fields api.github.com returns for a user,
+/// with placeholder numbers and dates.
+const GITHUB_USER: &str = r#"{"login":"emberian","id":1000001,"node_id":"MDQ6VXNlcjEwMDAwMDE=","avatar_url":"https://avatars.githubusercontent.com/u/1000001?v=4","url":"https://api.github.com/users/emberian","html_url":"https://github.com/emberian","type":"User","user_view_type":"public","site_admin":false,"name":null,"company":null,"blog":"https://ember.software","location":null,"email":null,"hireable":null,"bio":null,"public_repos":200,"followers":1000,"following":10,"created_at":"2010-01-01T00:00:00Z","updated_at":"2026-12-01T00:00:00Z"}"#;
