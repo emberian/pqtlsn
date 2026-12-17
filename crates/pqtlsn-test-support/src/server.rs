@@ -63,12 +63,28 @@ pub fn pki_until(not_after: Option<u64>) -> TestPki {
 /// [`pki`] for the DNS name `name`, with the leaf key, the root and the leaf as DER, so that a
 /// stand-in server keeps one key across runs ([`pki_from_der`]).
 pub fn pki_named(name: &str) -> (TestPki, Vec<u8>) {
-    let root_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    pki_with(name, KeyPair::generate_for(&PKCS_ED25519).unwrap(), KeyPair::generate_for(&PKCS_ED25519).unwrap())
+}
+
+/// [`pki_named`] with both Ed25519 keys derived from `seed` (the root's seed SHA3-256 of
+/// `seed ‖ "root"`, the leaf's of `seed ‖ "leaf"`). Every certificate byte is the same on every
+/// call: Ed25519 signs deterministically, and rcgen derives each serial from the key and fixes the
+/// default names and validity. A fixture's pinned root then survives its regeneration.
+pub fn pki_seeded(name: &str, seed: &[u8; 32]) -> TestPki {
+    let key = |label: &[u8]| {
+        // PKCS#8 v1 of an Ed25519 private key (RFC 8410): the fixed head, then the 32-byte seed.
+        let mut der = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        der.extend_from_slice(&pqtlsn_crypto::keccak::sha3_256(&[&seed[..], label].concat()));
+        KeyPair::try_from(der.as_slice()).unwrap()
+    };
+    pki_with(name, key(b"root"), key(b"leaf")).0
+}
+
+fn pki_with(name: &str, root_key: KeyPair, leaf_key: KeyPair) -> (TestPki, Vec<u8>) {
     let mut root_params = CertificateParams::new(Vec::<String>::new()).unwrap();
     root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let root = root_params.self_signed(&root_key).unwrap();
     let issuer = Issuer::new(root_params, root_key);
-    let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
     let leaf = CertificateParams::new(vec![name.to_string()]).unwrap().signed_by(&leaf_key, &issuer).unwrap();
     let key_der = leaf_key.serialize_der();
     (TestPki { root_der: root.der().to_vec(), chain: vec![leaf.der().to_vec()], other_chain: vec![leaf.der().to_vec()], leaf_key }, key_der)

@@ -8,8 +8,14 @@
 //!
 //! writes `<name>.pqtlsn`, `<name>.pins.hex` (SHA3-256 of each seat key, one per line) and
 //! `<name>.root.der` (the session's test root) for `witnessed-call`, `zktls-oracle-price`,
-//! `zktls-oracle-quote`, `fiat-payment`, `otc-quote`, `web-owner`, `gate-github-user` and
-//! `gate-dns-origin`, or only `name`.
+//! `zktls-oracle-quote`, `agent-quote`, `fiat-payment`, `otc-quote`, `web-owner`,
+//! `gate-github-user` and `gate-dns-origin`, or only `name`.
+//!
+//! `agent-quote` is the quote call of `zktls-oracle-quote` made for an agent's suspended tool
+//! form: its `context` is read from `agent-quote.context.hex` in the fixture directory, which the
+//! workshop's `agent_continuation` test states (the context of the form's digest), and its one
+//! seat key and its root are derived from fixed seeds, so the pin and the root the form names are
+//! the same in every regeneration.
 //!
 //! ```text
 //! cargo run --release -p pqtlsn-test-support --example workshop_fixtures -- <fixture dir> run <witnessed_run_example dir> [from]
@@ -21,7 +27,7 @@
 //! names the statement before it.
 //!
 //! Each invocation makes new keys, roots and randomness: the signatures, the seat keys and pins,
-//! the root, the session id, the hellos, the transcript, every traffic secret and so every
+//! the root (but for `agent-quote`'s seeded seat and root), the session id, the hellos, the transcript, every traffic secret and so every
 //! ciphertext byte and commitment differ from one invocation to the next. What one reproduces: each statement's kind, engine, binding, split, seats and
 //! threshold, group and suite, server name, context, the request template and its digest, the
 //! request and response plaintexts, and the records' lengths (the record shapes).
@@ -163,6 +169,16 @@ struct Spec<'a> {
     disclose: Disclose,
     /// The statement's `context`: [`context`] of the name, or a run's [`run_context`].
     context: [u8; 32],
+    /// With a seed, the seat's ML-DSA-87 key (two parties only) and the test root are derived
+    /// from it ([`seeded`]), so the pins and the root are the same in every regeneration;
+    /// otherwise both are fresh.
+    seed: Option<[u8; 32]>,
+}
+
+/// The seat key seed and the PKI seed (`pki_seeded`) a fixture's `seed` gives: SHA3-256 of the
+/// seed and `seat`, and of the seed and `pki`.
+fn seeded(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+    (sha3_256(&[&seed[..], b"seat"].concat()), sha3_256(&[&seed[..], b"pki"].concat()))
 }
 
 /// Run the session of `s`, write its files, and return the Keccak-256 of the statement the seats
@@ -170,7 +186,10 @@ struct Spec<'a> {
 fn fixture(dir: &std::path::Path, s: Spec<'_>) -> [u8; 32] {
     pqtlsn_tls::request::check_requests(&[Request::new(&s.request, &s.private).redacted()], s.host).expect("the request is in pqtlsn's grammar");
     let http: &'static [u8] = Box::leak(s.http.into_boxed_slice());
-    let (pki, _leaf_key) = server::pki_named(s.host);
+    let pki = match &s.seed {
+        Some(seed) => server::pki_seeded(s.host, &seeded(seed).1),
+        None => server::pki_named(s.host).0,
+    };
     let root_der = pki.root_der.clone();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let policy = FlightPolicy {
@@ -185,7 +204,12 @@ fn fixture(dir: &std::path::Path, s: Spec<'_>) -> [u8; 32] {
     cfg.max_request_len = s.request.len();
     cfg.context = s.context;
     let t0 = std::time::Instant::now();
-    let mut session = Session::new(cfg, policy).expect("session");
+    let mut session = Session::unprepared(cfg, policy).expect("session");
+    if let Some(seed) = &s.seed {
+        assert_eq!(s.mode, Mode::TwoParty, "a seeded fixture has one seat");
+        session.set_identity(1, std::sync::Arc::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&seeded(seed).0)));
+    }
+    session.prepare().expect("session");
     let shape = if s.records == 1 { server::Shape::Bytes(http) } else { server::Shape::Cut { http, records: s.records } };
     let (port, server) = server::serve_shaped(pki, cfg.group, cfg.suite, server::ServerFault::None, shape);
     let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -374,16 +398,18 @@ fn run_fixtures(dir: &std::path::Path, input: &std::path::Path, from: u64) {
                 http: read(&format!("call{k}.response.bin")),
                 records: 5,
                 context: run_context(&run, k, &prev, &[0; 32]),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
     }
 }
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 9] = [
     "witnessed-call",
     "zktls-oracle-price",
     "zktls-oracle-quote",
+    "agent-quote",
     "fiat-payment",
     "otc-quote",
     "web-owner",
@@ -449,6 +475,7 @@ fn main() {
                 http,
                 records,
                 context: context("witnessed-call"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -469,11 +496,13 @@ fn main() {
                 http,
                 records: 1,
                 context: context("zktls-oracle-price"),
+                seed: None,
                 disclose: Disclose { response: true, request: false },
             },
         );
     }
-    if want("zktls-oracle-quote") {
+    // The quote call: the body's `side` value and the credential private.
+    let quote = || {
         let request = b"POST /v1/quote HTTP/1.1\r\nHost: api.oracle.example\r\nAuthorization: Bearer sk_pqtlsn_live_42ab\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"mint\":\"SOL\",\"side\":\"bid\"}".to_vec();
         let mut private = ranges(&request, &[b"sk_pqtlsn_live_42ab"]);
         let bid = request.len() - 5;
@@ -483,6 +512,10 @@ fn main() {
             "Set-Cookie: sid=pqtlsn_cookie_88ff\r\n",
             r#"{"account":"private-user@oracle.example","quote":{"mint":"SOL","price_e6":187420000}}"#,
         );
+        (request, private, http)
+    };
+    if want("zktls-oracle-quote") {
+        let (request, private, http) = quote();
         fixture(
             &dir,
             Spec {
@@ -494,6 +527,27 @@ fn main() {
                 http,
                 records: 1,
                 context: context("zktls-oracle-quote"),
+                seed: None,
+                disclose: Disclose { response: true, request: true },
+            },
+        );
+    }
+    if want("agent-quote") {
+        let (request, private, http) = quote();
+        let named = std::fs::read_to_string(dir.join("agent-quote.context.hex"))
+            .expect("agent-quote.context.hex: the workshop's agent_continuation test states the quote form's context");
+        fixture(
+            &dir,
+            Spec {
+                name: "agent-quote",
+                host: "api.oracle.example",
+                mode: Mode::TwoParty,
+                request,
+                private,
+                http,
+                records: 1,
+                context: unhex(&named).try_into().expect("a 32-byte context"),
+                seed: Some(context("agent-quote")),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -517,6 +571,7 @@ fn main() {
                 http,
                 records: 1,
                 context: context("fiat-payment"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -537,6 +592,7 @@ fn main() {
                 http,
                 records: 1,
                 context: context("otc-quote"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -558,6 +614,7 @@ fn main() {
                 http,
                 records: 1,
                 context: context("web-owner"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -582,6 +639,7 @@ fn main() {
                 http,
                 records: 1,
                 context: context("gate-github-user"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -600,6 +658,7 @@ fn main() {
                 http,
                 records: 1,
                 context: context("gate-dns-origin"),
+                seed: None,
                 disclose: Disclose { response: true, request: true },
             },
         );
