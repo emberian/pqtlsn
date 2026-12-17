@@ -14,8 +14,8 @@ import { createCipheriv } from "node:crypto";
 import { tile, openRecords, chainOutcome } from "../tls.js";
 import { trafficKeyIv, nextTrafficSecret, keccak256 } from "../crypto.js";
 import { extractor } from "../extract.js";
-import { Layouts, b58encode, cat, hex } from "../codec.js";
-import { gather, openFromLedger, wholeHistory } from "../history.js";
+import { Layouts, b58decode, b58encode, b64encode, cat, hex } from "../codec.js";
+import { gather, openFromLedger, requestEvents, unreleasedEvents, wholeHistory } from "../history.js";
 
 const L = JSON.parse(readFileSync(new URL("../layouts.json", import.meta.url)));
 const WASM = new URL("../pqtlsn_extract.wasm", import.meta.url);
@@ -194,6 +194,37 @@ test("a closed request's response is opened from the ledger under the check its 
     assert.equal(o.check, check);
     assert.deepEqual(o.opened.verdict, want, `check ${check}`);
   }
+});
+
+test("an event counts only where the program itself logged it, in a transaction that succeeded", async () => {
+  const E = L.request_event, records = buf(seal(SECRET, 0, HTTP, 23, 3), seal(SECRET, 1, [1, 0], 21));
+  const body = unhex(FX.request_event.body);
+  body[E.body.KIND] = E.kinds.SETTLED;
+  body[E.body.CHECK] = 0;
+  body.set(b58decode(REQUEST), E.body.REQUEST);
+  const data = (...f) => `Program data: ${f.map(b64encode).join(" ")}`;
+  const tag = (t) => new TextEncoder().encode(t);
+  const lines = [data(tag(E.tag), body), data(tag(L.unreleased_event.tag), b58decode(REQUEST), b58decode(SEAT))];
+  const run = (id, depth, ...within) => [`Program ${id} invoke [${depth}]`, ...within, `Program ${id} success`];
+  /** What is read of a closed request of check TAGS whose Settle's transaction logged `logs`. */
+  const settled = async (logs, err = null) => {
+    const txs = closedLedger(L.check.TAGS, records);
+    const named = [REQUEST, ESCROW, SEAT, OTHER, OTHER, OTHER, OTHER, OTHER, OTHER], keys = [PAYER, REQUEST, ESCROW, SEAT, OTHER, PROGRAM];
+    txs.push({ signature: "settle", slot: 200, blockTime: 1797000200, meta: { err, logMessages: logs }, transaction: { message: { accountKeys: keys, instructions: [{ programIdIndex: 5, accounts: named.map((a) => keys.indexOf(a)), data: b58encode(Uint8Array.of(L.tags.SETTLE)) }] } } });
+    const events = await wholeHistory(ledgerRpc(txs), LL, PROGRAM, REQUEST);
+    const o = openFromLedger(gather(events, REQUEST), LL, { program: PROGRAM, request: REQUEST });
+    return { events: events.flatMap((e) => [...requestEvents(e.logs, LL), ...unreleasedEvents(e.logs, LL)]).length, check: o.check, verdict: o.opened.verdict };
+  };
+  const read = { events: 2, check: 0, verdict: null };
+  assert.deepEqual(await settled(run(PROGRAM, 1, ...lines)), read);
+  assert.deepEqual(await settled(run(PROGRAM, 1, ...run(OTHER, 2), ...lines)), read, "after a program it called returned");
+  assert.deepEqual(await settled(run(OTHER, 1, ...run(PROGRAM, 2, ...lines))), read, "called by another program");
+  const none = { events: 0, check: L.check.TAGS, verdict: { state: "FAULTED", code: L.faulted.PADDED | (0 << 8) } };
+  assert.deepEqual(await settled([...run(PROGRAM, 1), ...run(OTHER, 1, ...lines)]), none, "another program's, beside it");
+  assert.deepEqual(await settled(run(PROGRAM, 1, ...run(OTHER, 2, ...lines))), none, "another program's, called by it");
+  assert.deepEqual(await settled(run(OTHER, 1, ...run(PROGRAM, 2), ...lines)), none, "its caller's");
+  assert.deepEqual(await settled(run(OTHER, 1, `Program log: Program ${PROGRAM} invoke [2]`, ...lines)), none, "a printed line is no invocation");
+  assert.deepEqual(await settled(run(PROGRAM, 1, ...lines), { InstructionError: [1, { Custom: 1 }] }), none, "a transaction that failed changed nothing");
 });
 
 test("a request with more transactions than a few pages is read to its CreateRequest, and its buffer whole", async () => {

@@ -29,9 +29,28 @@ export async function history(rpc, L, program, address, { limit = 50, before = n
       try { d = L.ixData(ix.data); } catch (e) { d = { name: `tag ${ix.data[0]}`, error: e.message }; }
       return { ...ix, d };
     });
-    events.push({ sig: s.signature, slot: tx.slot, time: tx.blockTime, err: tx.meta?.err ?? null, ixs, logs: tx.meta?.logMessages || [], signer: tx.transaction.message.accountKeys[0], tokens: tokenMoves(tx) });
+    events.push({ sig: s.signature, slot: tx.slot, time: tx.blockTime, err: tx.meta?.err ?? null, ixs, logs: programLogs(tx, program), signer: tx.transaction.message.accountKeys[0], tokens: tokenMoves(tx) });
   }
   return events;
+}
+
+/** The `Program data:` lines `program` itself logged in a transaction that succeeded: each line is the
+ *  program's on top of the invocation stack the `invoke`/`success`/`failed` lines make (as
+ *  `pqtlsn-sol verify` attributes them), so another program's line with an event's bytes is not taken. */
+export function programLogs(tx, program) {
+  const stack = [], out = [];
+  if (tx.meta?.err) return out;
+  for (const line of tx.meta?.logMessages || []) {
+    if (line.startsWith("Program data: ")) {
+      if (stack.at(-1) === program) out.push(line);
+      continue;
+    }
+    const [word, id, what] = line.split(" ");
+    if (word !== "Program") continue;
+    if (what === "invoke") stack.push(id);
+    else if ((what === "success" || what?.startsWith("failed")) && stack.at(-1) === id) stack.pop();
+  }
+  return out;
 }
 
 /** Every transaction that named `address`, oldest first: `history`'s pages, each before the last,
