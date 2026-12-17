@@ -163,7 +163,9 @@ fn verify(
             .map_err(|e| Error::Certificate(format!("TLS 1.3 CertificateVerify signature invalid: {e:?}")))?;
     }
 
-    let mut p256_ca = is_p256_spki(path.anchor().subject_public_key_info.as_ref());
+    // A `TrustAnchor` keeps its SubjectPublicKeyInfo without the outer SEQUENCE; webpki puts it back.
+    let anchor_spki = webpki::spki_for_anchor(path.anchor());
+    let mut p256_ca = is_p256_spki(anchor_spki.as_ref());
     let mut verified_intermediate_count = 0;
     for intermediate in path.intermediate_certificates() {
         verified_intermediate_count += 1;
@@ -184,7 +186,7 @@ fn verify(
     Ok(CertificateChainReport {
         chain_len: chain.len(),
         verified_intermediate_count,
-        trust_anchor_spki_sha3_256: sha3_256_parts(&[path.anchor().subject_public_key_info.as_ref()]),
+        trust_anchor_spki_sha3_256: sha3_256_parts(&[anchor_spki.as_ref()]),
         p256_ca_key_in_verified_path: p256_ca,
         policy,
         verified_at_unix: now_unix,
@@ -219,5 +221,26 @@ mod tests {
         p384[22] = 0x00;
         p384[23] = 0x22;
         assert!(!is_p256_spki(&p384));
+    }
+
+    /// The trust anchor's own key is on the verified path: when it is the only P-256 CA key there, the
+    /// sunset policy still sees it, and the report names the anchor's SubjectPublicKeyInfo as DER.
+    #[test]
+    fn a_p256_trust_anchor_counts_as_a_p256_ca_key() {
+        use x509_parser::pem::Pem;
+        use x509_parser::prelude::X509Certificate;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        let t: u64 = std::fs::read_to_string(format!("{dir}/chains-captured-unix.txt")).unwrap().trim().parse().unwrap();
+        let pem = std::fs::read(format!("{dir}/chain-github.com.pem")).unwrap();
+        let chain: Vec<Vec<u8>> = Pem::iter_from_buffer(&pem).map(|p| p.unwrap().contents).collect();
+        // chain[1], Sectigo's DV E36, holds a P-256 key. As the only root, it is the path's only CA.
+        let (_, ca) = X509Certificate::from_der(&chain[1]).unwrap();
+        let roots = Roots::Custom(vec![chain[1].clone()]);
+
+        let r = verify_chain("github.com", &chain[..1], t, P256CaPolicy::ReportOnly, &roots).unwrap();
+        assert_eq!(r.verified_intermediate_count, 0);
+        assert!(r.p256_ca_key_in_verified_path);
+        assert_eq!(r.trust_anchor_spki_sha3_256, sha3_256_parts(&[ca.tbs_certificate.subject_pki.raw]));
+        assert!(matches!(verify_chain("github.com", &chain[..1], t, P256CaPolicy::RejectP256CaRoots, &roots), Err(Error::Policy(_))));
     }
 }
