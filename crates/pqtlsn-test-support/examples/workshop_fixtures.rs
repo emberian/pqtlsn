@@ -9,10 +9,19 @@
 //! writes `<name>.pqtlsn`, `<name>.pins.hex` (SHA3-256 of each seat key, one per line) and
 //! `<name>.root.der` (the session's test root) for `witnessed-call`, `zktls-oracle-price`,
 //! `zktls-oracle-quote`, `fiat-payment`, `otc-quote`, `web-owner`, `gate-github-user` and
-//! `gate-dns-origin`, or only `name`. Each run makes new
-//! keys, roots and randomness: the signatures, the seat keys and pins, the root, the session id,
-//! the hellos, the transcript, every traffic secret and so every ciphertext byte and commitment differ
-//! from run to run. What a run reproduces: each statement's kind, engine, binding, split, seats and
+//! `gate-dns-origin`, or only `name`.
+//!
+//! ```text
+//! cargo run --release -p pqtlsn-test-support --example workshop_fixtures -- <fixture dir> run <witnessed_run_example dir>
+//! ```
+//!
+//! writes the three chained sessions `run-0`, `run-1`, `run-2` of the workshop's example run of
+//! witnessed calls ([`run_fixtures`]); `compare` leaves them out, as each later one's `context`
+//! names the statement before it.
+//!
+//! Each invocation makes new keys, roots and randomness: the signatures, the seat keys and pins,
+//! the root, the session id, the hellos, the transcript, every traffic secret and so every
+//! ciphertext byte and commitment differ from one invocation to the next. What one reproduces: each statement's kind, engine, binding, split, seats and
 //! threshold, group and suite, server name, context, the request template and its digest, the
 //! request and response plaintexts, and the records' lengths (the record shapes).
 //!
@@ -151,9 +160,13 @@ struct Spec<'a> {
     http: Vec<u8>,
     records: usize,
     disclose: Disclose,
+    /// The statement's `context`: [`context`] of the name, or a run's [`run_context`].
+    context: [u8; 32],
 }
 
-fn fixture(dir: &std::path::Path, s: Spec<'_>) {
+/// Run the session of `s`, write its files, and return the Keccak-256 of the statement the seats
+/// signed (`pqtlsn_mpc::quorum::statement_digest`).
+fn fixture(dir: &std::path::Path, s: Spec<'_>) -> [u8; 32] {
     pqtlsn_tls::request::check_requests(&[Request::new(&s.request, &s.private).redacted()], s.host).expect("the request is in pqtlsn's grammar");
     let http: &'static [u8] = Box::leak(s.http.into_boxed_slice());
     let (pki, _leaf_key) = server::pki_named(s.host);
@@ -169,7 +182,7 @@ fn fixture(dir: &std::path::Path, s: Spec<'_>) {
     let mut cfg = Config::new(NamedGroup::X25519MlKem768, CipherSuite::ChaCha20Poly1305Sha256, s.mode);
     cfg.engine = Engine::Authenticated;
     cfg.max_request_len = s.request.len();
-    cfg.context = context(s.name);
+    cfg.context = s.context;
     let t0 = std::time::Instant::now();
     let mut session = Session::new(cfg, policy).expect("session");
     let shape = if s.records == 1 { server::Shape::Bytes(http) } else { server::Shape::Cut { http, records: s.records } };
@@ -220,6 +233,7 @@ fn fixture(dir: &std::path::Path, s: Spec<'_>) {
         s.private,
         http.len()
     );
+    pqtlsn_mpc::quorum::statement_digest(&r.signed_message).expect("a statement heads the signed message")
 }
 
 /// `request` with the ranges of each `secret` in it.
@@ -308,6 +322,52 @@ fn reproducible(dir: &std::path::Path, name: &str) -> String {
     )
 }
 
+/// The `context` of the call at `index` of run `run`, after the call whose signed statement has
+/// Keccak-256 `prev` (zero at index 0), authorized by what `auth` digests (zero for none): the
+/// workshop's `PanZk.WitnessedCall.Run.context`, Keccak-256 of
+/// `"witnessed-call/context/v1" ‖ run ‖ index (8 bytes, little-endian) ‖ prev ‖ auth`.
+fn run_context(run: &[u8; 32], index: u64, prev: &[u8; 32], auth: &[u8; 32]) -> [u8; 32] {
+    pqtlsn_crypto::keccak::keccak256_parts(&[b"witnessed-call/context/v1", run, &index.to_le_bytes(), prev, auth])
+}
+
+/// The three chained sessions of the workshop's example run (`PanZk.WitnessedCall.Run.Example`),
+/// from the files its emitter writes (`panzk-zkvm-emit witnessed-call-artifacts OUT_DIR` writes
+/// `OUT_DIR/witnessed_run_example/`): `run-0`, `run-1`, `run-2`. Each request is Lean's
+/// `call<k>.request.bin` with its private ranges `call<k>.private` (the credential, the system
+/// prompt, the user turns and the earlier answers), each response Lean's `call<k>.response.bin`
+/// cut into five records, and each statement's `context` is [`run_context`] of its position, the
+/// statement before it and no authorization.
+fn run_fixtures(dir: &std::path::Path, input: &std::path::Path) {
+    let read = |name: &str| std::fs::read(input.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let run: [u8; 32] = read("run.id").try_into().expect("a 32-byte run identifier");
+    assert_eq!(read("context.kat"), run_context(&run, 1, &[0x11; 32], &[0; 32]), "Lean's known answer of Run.context");
+    let mut prev = [0u8; 32];
+    for k in 0..3u64 {
+        let private = read(&format!("call{k}.private"))
+            .chunks_exact(16)
+            .map(|c| {
+                let at = u64::from_le_bytes(c[..8].try_into().unwrap()) as usize;
+                at..at + u64::from_le_bytes(c[8..].try_into().unwrap()) as usize
+            })
+            .collect();
+        let name = format!("run-{k}");
+        prev = fixture(
+            dir,
+            Spec {
+                name: &name,
+                host: HOST,
+                mode: Mode::TwoParty,
+                request: read(&format!("call{k}.request.bin")),
+                private,
+                http: read(&format!("call{k}.response.bin")),
+                records: 5,
+                context: run_context(&run, k, &prev, &[0; 32]),
+                disclose: Disclose { response: true, request: true },
+            },
+        );
+    }
+}
+
 const NAMES: [&str; 8] = [
     "witnessed-call",
     "zktls-oracle-price",
@@ -338,6 +398,10 @@ fn main() {
     assert_eq!(hex(&turboshake256(&[], 0x1F, 16)), "367a329dafea871c7802ec67f905ae13");
     let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("fixture directory"));
     let only = std::env::args().nth(2);
+    if only.as_deref() == Some("run") {
+        run_fixtures(&dir, std::env::args().nth(3).expect("the witnessed_run_example directory").as_ref());
+        return;
+    }
     let want = |n: &str| only.as_deref().is_none_or(|o| o == n);
 
     if want("witnessed-call") {
@@ -371,6 +435,7 @@ fn main() {
                 private,
                 http,
                 records,
+                context: context("witnessed-call"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -390,6 +455,7 @@ fn main() {
                 private,
                 http,
                 records: 1,
+                context: context("zktls-oracle-price"),
                 disclose: Disclose { response: true, request: false },
             },
         );
@@ -414,6 +480,7 @@ fn main() {
                 private,
                 http,
                 records: 1,
+                context: context("zktls-oracle-quote"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -436,6 +503,7 @@ fn main() {
                 private,
                 http,
                 records: 1,
+                context: context("fiat-payment"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -455,6 +523,7 @@ fn main() {
                 private,
                 http,
                 records: 1,
+                context: context("otc-quote"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -475,6 +544,7 @@ fn main() {
                 private: vec![],
                 http,
                 records: 1,
+                context: context("web-owner"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -498,6 +568,7 @@ fn main() {
                 private,
                 http,
                 records: 1,
+                context: context("gate-github-user"),
                 disclose: Disclose { response: true, request: true },
             },
         );
@@ -515,6 +586,7 @@ fn main() {
                 private: vec![],
                 http,
                 records: 1,
+                context: context("gate-dns-origin"),
                 disclose: Disclose { response: true, request: true },
             },
         );
