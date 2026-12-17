@@ -30,9 +30,9 @@ pub fn serve(a: &SignerArgs<'_>, extension: Option<Arc<dyn SignerExtension>>, on
         signer = signer.with_extension(x);
     }
     let signer = Arc::new(signer);
-    let listener = bind_socket(a.socket).map_err(|e| format!("{}: {e}", a.socket.display()))?;
     let mut uids = vec![my_uid()];
     uids.extend_from_slice(a.allow_uids);
+    let listener = bind_socket(a.socket, &uids).map_err(|e| format!("{}: {e}", a.socket.display()))?;
     on_start(&pqtlsn_crypto::keccak::sha3_256(&signer.public_key()), &uids);
     serve_signer(&listener, &signer, &uids, 64).map_err(|e| e.to_string())
 }

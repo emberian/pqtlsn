@@ -4279,8 +4279,8 @@ mod tests {
         let ext = Arc::new(crate::signer::JortsExtension::new(key, chain.clone()));
         let policy = SignerPolicy { servers: Some(vec!["a.test".into()]), ..SignerPolicy::default() };
         let signer = Arc::new(Signer::new(pqtlsn_crypto::mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_extension(ext.clone()));
-        let listener = bind_socket(&d.join("s")).unwrap();
         let me = my_uid();
+        let listener = bind_socket(&d.join("s"), &[me]).unwrap();
         std::thread::spawn(move || serve_signer(&listener, &signer, &[me], 8));
         let remote = crate::signer::RemoteReleaseKey::of(Arc::new(RemoteSigner::connect(&d.join("s"), me).unwrap())).unwrap().unwrap();
         // The test's chain is the one the signer reads: run the hold against it.

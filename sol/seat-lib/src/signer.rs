@@ -266,8 +266,8 @@ mod tests {
         let chain = chain(seat.public_key());
         let ext = Arc::new(JortsExtension::new(seat, chain.clone()));
         let signer = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), policy, None).unwrap().with_extension(ext.clone()));
-        let listener = bind_socket(&sock).unwrap();
         let me = my_uid();
+        let listener = bind_socket(&sock, &[me]).unwrap();
         let s2 = signer.clone();
         std::thread::spawn(move || serve_signer(&listener, &s2, &[me], 8));
         let remote = Arc::new(RemoteSigner::connect(&sock, me).unwrap());
@@ -348,7 +348,7 @@ mod tests {
         // A signer without the key: the serving process sees none.
         let sock2 = d.join("plain.sock");
         let plain = Arc::new(Signer::new(mldsa::SigningKey::from_seed(&[3; 32]), SignerPolicy::default(), None).unwrap());
-        let listener = bind_socket(&sock2).unwrap();
+        let listener = bind_socket(&sock2, &[me]).unwrap();
         std::thread::spawn(move || serve_signer(&listener, &plain, &[me], 8));
         assert!(RemoteReleaseKey::of(Arc::new(RemoteSigner::connect(&sock2, me).unwrap())).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&d);
