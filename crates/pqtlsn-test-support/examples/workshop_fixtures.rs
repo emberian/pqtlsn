@@ -12,11 +12,12 @@
 //! `gate-dns-origin`, or only `name`.
 //!
 //! ```text
-//! cargo run --release -p pqtlsn-test-support --example workshop_fixtures -- <fixture dir> run <witnessed_run_example dir>
+//! cargo run --release -p pqtlsn-test-support --example workshop_fixtures -- <fixture dir> run <witnessed_run_example dir> [from]
 //! ```
 //!
-//! writes the three chained sessions `run-0`, `run-1`, `run-2` of the workshop's example run of
-//! witnessed calls ([`run_fixtures`]); `compare` leaves them out, as each later one's `context`
+//! writes the chained sessions `run-0`, `run-1`, .. of the workshop's example run of witnessed
+//! calls ([`run_fixtures`]), or only those from position `from` on, chained after the `run-<from - 1>`
+//! already in the fixture directory; `compare` leaves them out, as each later one's `context`
 //! names the statement before it.
 //!
 //! Each invocation makes new keys, roots and randomness: the signatures, the seat keys and pins,
@@ -330,19 +331,30 @@ fn run_context(run: &[u8; 32], index: u64, prev: &[u8; 32], auth: &[u8; 32]) -> 
     pqtlsn_crypto::keccak::keccak256_parts(&[b"witnessed-call/context/v1", run, &index.to_le_bytes(), prev, auth])
 }
 
-/// The three chained sessions of the workshop's example run (`PanZk.WitnessedCall.Run.Example`),
-/// from the files its emitter writes (`panzk-zkvm-emit witnessed-call-artifacts OUT_DIR` writes
-/// `OUT_DIR/witnessed_run_example/`): `run-0`, `run-1`, `run-2`. Each request is Lean's
-/// `call<k>.request.bin` with its private ranges `call<k>.private` (the credential, the system
-/// prompt, the user turns and the earlier answers), each response Lean's `call<k>.response.bin`
-/// cut into five records, and each statement's `context` is [`run_context`] of its position, the
-/// statement before it and no authorization.
-fn run_fixtures(dir: &std::path::Path, input: &std::path::Path) {
+/// The chained sessions of the workshop's example run (`PanZk.WitnessedCall.Run.Example`), from the
+/// files its emitter writes (`panzk-zkvm-emit witnessed-call-artifacts OUT_DIR` writes
+/// `OUT_DIR/witnessed_run_example/`): `run-<k>` for every `call<k>.request.bin` there, from position
+/// `from` on. Each request is Lean's `call<k>.request.bin` with its private ranges
+/// `call<k>.private` (the credentials, the system prompt, the user turns and the earlier answers)
+/// to the server `call<k>.host` names (the messages API, or the notes tool of the run's last call),
+/// each response Lean's `call<k>.response.bin` cut into five records, and each statement's
+/// `context` is [`run_context`] of its position, the statement before it (from `run-<from - 1>` in
+/// `dir` when `from` is not zero) and no authorization.
+fn run_fixtures(dir: &std::path::Path, input: &std::path::Path, from: u64) {
     let read = |name: &str| std::fs::read(input.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
     let run: [u8; 32] = read("run.id").try_into().expect("a 32-byte run identifier");
     assert_eq!(read("context.kat"), run_context(&run, 1, &[0x11; 32], &[0; 32]), "Lean's known answer of Run.context");
-    let mut prev = [0u8; 32];
-    for k in 0..3u64 {
+    let calls = (0u64..).take_while(|k| input.join(format!("call{k}.request.bin")).exists()).count() as u64;
+    let mut prev = match from {
+        0 => [0u8; 32],
+        k => {
+            let bytes = std::fs::read(dir.join(format!("run-{}.pqtlsn", k - 1))).expect("the call before the first one made");
+            let r = Receipt::from_bytes(&bytes).expect("a pqtlsn receipt");
+            pqtlsn_mpc::quorum::statement_digest(&r.signed_message).expect("a statement heads the signed message")
+        }
+    };
+    for k in from..calls {
+        let host = String::from_utf8(read(&format!("call{k}.host"))).expect("a server name");
         let private = read(&format!("call{k}.private"))
             .chunks_exact(16)
             .map(|c| {
@@ -355,7 +367,7 @@ fn run_fixtures(dir: &std::path::Path, input: &std::path::Path) {
             dir,
             Spec {
                 name: &name,
-                host: HOST,
+                host: &host,
                 mode: Mode::TwoParty,
                 request: read(&format!("call{k}.request.bin")),
                 private,
@@ -399,7 +411,8 @@ fn main() {
     let dir = std::path::PathBuf::from(std::env::args().nth(1).expect("fixture directory"));
     let only = std::env::args().nth(2);
     if only.as_deref() == Some("run") {
-        run_fixtures(&dir, std::env::args().nth(3).expect("the witnessed_run_example directory").as_ref());
+        let from = std::env::args().nth(4).map_or(0, |f| f.parse().expect("a position"));
+        run_fixtures(&dir, std::env::args().nth(3).expect("the witnessed_run_example directory").as_ref(), from);
         return;
     }
     let want = |n: &str| only.as_deref().is_none_or(|o| o == n);
