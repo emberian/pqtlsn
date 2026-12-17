@@ -1421,6 +1421,7 @@ dependencies = [
 name = "pqtlsn-test-support"
 version = "0.1.0"
 dependencies = [
+ "keccak 0.2.3",
  "pqtlsn-crypto",
  "pqtlsn-mpc",
  "pqtlsn-tls",

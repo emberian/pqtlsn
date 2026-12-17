@@ -15,3 +15,8 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "rin
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# examples/workshop_fixtures.rs: Keccak-p[1600, 12] for TurboSHAKE256 (already in the tree through
+# pqtlsn-crypto).
+keccak = "=0.2.3"
