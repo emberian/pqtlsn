@@ -54,8 +54,10 @@ jobs:
       # minutes; those that inject faults need
       # `--features fault-injection`), pqtlsn-transport's whole-session test (session), and the
       # live-network tests (live, live_llm; ignored by default).
-      - name: pqtlsn-wire (the statement, the records and the table of combinations)
-        run: cargo test --locked -p pqtlsn-wire --lib
+      - name: pqtlsn-wire (the statement, the records, the receipt bytes, the table of combinations, and the known answers shared with lean/PqTlsn/Spec/WireKat.lean)
+        run: |
+          cargo test --locked -p pqtlsn-wire --lib
+          cargo test --locked -p pqtlsn-wire --features alloc --lib --test lean_kat
       - name: pqtlsn-crypto
         run: cargo test --locked -p pqtlsn-crypto --lib --test mlkem_kat
       - name: pqtlsn-tls

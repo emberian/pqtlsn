@@ -22,6 +22,7 @@ import PqTlsn.Circuit.Resumption
 import PqTlsn.Circuit.Sha512
 import PqTlsn.Circuit.Stages384
 import PqTlsn.Circuit.Text
+import PqTlsn.Spec.Wire
 
 /-! The axioms of every theorem `EmitCircuits.lean` names beside an emitted circuit or program
 (expected: at most `propext`, `Classical.choice`, `Quot.sound`). Printed on every build and
@@ -34,6 +35,7 @@ name (`ci/lean_citations.py` requires every cited name to be printed here or in 
 #print axioms PqTlsn.Circuit.Aes.expand_circuit_eval
 #print axioms PqTlsn.Circuit.AppStage.appStage_eval
 #print axioms PqTlsn.Circuit.AppStage.satsCommit_eval
+#print axioms PqTlsn.Circuit.AppStage.catsCommit_eval
 #print axioms PqTlsn.Circuit.Arith.add_circuit_eval
 #print axioms PqTlsn.Circuit.Arith.addMod_circuit_eval
 #print axioms PqTlsn.Circuit.Arith.cbdCount_circuit_eval
@@ -79,3 +81,6 @@ name (`ci/lean_citations.py` requires every cited name to be printed here or in 
 #print axioms PqTlsn.Circuit.Stages384.hs384_eval
 #print axioms PqTlsn.Circuit.Stages384.keyUpdate384_eval
 #print axioms PqTlsn.Spec.Gf128.ghashV_eq_ghash
+#print axioms PqTlsn.Spec.Keccak.keccak256Sponge_eq
+#print axioms PqTlsn.Spec.Wire.parse_encode
+#print axioms PqTlsn.Spec.Wire.encode_length

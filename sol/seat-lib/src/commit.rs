@@ -70,7 +70,7 @@ pub struct Commitment<'a> {
     pub request: Address,
     /// The serving seat: one of the request's seats ([`rq::SEATS`]), whose endorsement this is.
     pub seat: Address,
-    /// The bytes of the session's statement: the 355 of a kind-2 statement (a public request) or
+    /// The bytes of the session's statement: the 387 of a kind-2 statement (a public request) or
     /// a kind-4 one (a sealed request), the kinds the program commits (another is refused there,
     /// not here).
     pub statement: &'a [u8],

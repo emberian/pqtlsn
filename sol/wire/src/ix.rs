@@ -74,8 +74,8 @@ pub const ROTATE_SEAT_ROOT: u8 = 32;
 pub const CREATE_REQUEST: u8 = 50;
 /// `[submitter s, request w, seat w, attestation, buffer w]`, and for a request that takes a bond
 /// ([`crate::account::request::bond`] not zero) `[..., prover_token w, escrow w, mint,
-/// token_program]`; data `statement (355), pad (32), salt (32)` ([`COMMIT_LEN`]; a sealed request's
-/// `statement (355), sealed pad (80)`, [`COMMIT_SEALED_LEN`]). The whole commitment, in
+/// token_program]`; data `statement (387), pad (32), salt (32)` ([`COMMIT_LEN`]; a sealed request's
+/// `statement (387), sealed pad (80)`, [`COMMIT_SEALED_LEN`]). The whole commitment, in
 /// one instruction, of an open request strictly before the seat's commit-by slot (which is at most
 /// the request's deadline slot), by a key the request allows
 /// ([`crate::account::request::may_commit`]):
@@ -475,12 +475,12 @@ impl<'a> CreateRequest<'a> {
     }
 }
 
-/// [`COMMIT`] data: `1 + 355 + 32 + 32` bytes: the statement and the prover's pad and the salt that
+/// [`COMMIT`] data: `1 + 387 + 32 + 32` bytes: the statement and the prover's pad and the salt that
 /// open the statement's pad commitment. The response commitment `R` is not in it: the program
 /// hashes the buffer's records ([`pqtlsn_wire::records::buffer_commitment`]) and stores that.
 pub const COMMIT_LEN: usize = 1 + STATEMENT_LEN + 64;
 
-/// [`COMMIT`] data of a sealed request: `1 + 355 + 80` bytes: the statement (kind 4) and the
+/// [`COMMIT`] data of a sealed request: `1 + 387 + 80` bytes: the statement (kind 4) and the
 /// prover's pad sealed to the request's recipient
 /// ([`crate::account::request::SEALED_PAD_LEN`] bytes, under [`crate::release::sealed_pad_info`]
 /// and the statement digest; the program stores it and does not read it).
@@ -496,7 +496,7 @@ pub fn commit_sealed(out: &mut [u8], statement: &[u8], sealed_pad: &[u8; crate::
     Some(at)
 }
 
-/// [`COMMIT`] data for `statement`, the bytes of a `pqtlsn/statement` (355 for the kind 2 the
+/// [`COMMIT`] data for `statement`, the bytes of a `pqtlsn/statement` (387 for the kind 2 the
 /// program takes; another kind's length is written as given and refused by the program).
 #[must_use]
 pub fn commit(out: &mut [u8], statement: &[u8], pad: &[u8; 32], salt: &[u8; 32]) -> Option<usize> {

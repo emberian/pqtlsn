@@ -234,16 +234,17 @@ pub const CLIENT_KEYS_BITS: usize = 256 + 256 + 96;
 /// The application stage (garbled): the notary's `Sb(ms)` and the prover's `d_C || d_S` give
 /// `CATS` and `SATS`. `CATS` stays in the computation, which derives the client write key and IV
 /// from it (`HKDF-Expand-Label(CATS, "key" | "iv", "", 32 | 12)`, RFC 8446 section 7.3); the
-/// notary receives `SATS xor pad` (the prover's uniform `pad`), both parties
-/// [`crate::quorum::sats_commitment`] of `SATS`. Keeps `CATS || key || iv`, then the prover's
-/// digest wires. Outputs in the layout of [`crate::session::application_stage`] with one seat:
-/// the seat's share, then the commitment.
+/// notary receives `SATS xor pad ‖ CATS xor pad_c` (the prover's uniform pads), both parties
+/// [`crate::quorum::sats_commitment`] of `SATS` and [`crate::quorum::cats_commitment`] of `CATS`.
+/// Keeps `CATS || key || iv`, then the prover's digest wires. Outputs in the layout of
+/// [`crate::session::application_stage`] with one seat: the seat's shares, then the commitments.
 #[must_use]
 pub fn application_stage(cfg: &Config) -> Stage {
     let mut b = Builder::new();
     let sb = b.inputs(NOTARY, 256);
     let d = b.inputs(PROVER, 512);
     let pad = b.inputs(PROVER, 256);
+    let pad_c = b.inputs(PROVER, 256);
     let mut x = sb;
     x.extend_from_slice(&d);
     let secrets = Program::TthOuterSha256.prog().instantiate(&mut b, &x);
@@ -252,14 +253,17 @@ pub fn application_stage(cfg: &Config) -> Stage {
     let mut keep = cats.clone();
     keep.extend(Program::TrafficKeysSha256.prog().instantiate(&mut b, &cats));
     keep.extend_from_slice(&d);
-    let q = b.xor_many(&sats, &pad);
-    // `PqTlsn.Circuit.AppStage.satsCommit_eval`: Keccak-256("pqtlsn/sats" || SATS).
-    let commitment = Program::SatsCommitKeccak256.prog().instantiate(&mut b, &sats);
+    let mut q = b.xor_many(&sats, &pad);
+    q.extend(b.xor_many(&cats, &pad_c));
+    // `PqTlsn.Circuit.AppStage.satsCommit_eval`: Keccak-256("pqtlsn/sats" || SATS), and
+    // `PqTlsn.Circuit.AppStage.catsCommit_eval`: Keccak-256("pqtlsn/cats" || CATS).
+    let mut commitments = Program::SatsCommitKeccak256.prog().instantiate(&mut b, &sats);
+    commitments.extend(Program::CatsCommitKeccak256.prog().instantiate(&mut b, &cats));
     Stage {
-        id: stage_id("resumption/application", &[&cfg.suite.id().to_be_bytes()]),
+        id: stage_id("resumption/application", &[&cfg.suite.id().to_be_bytes(), b"sats+cats"]),
         circuit: b.finish(),
         carried: vec![],
-        outputs: vec![Output { bits: q, to: vec![NOTARY] }, Output { bits: commitment, to: vec![PROVER, NOTARY] }],
+        outputs: vec![Output { bits: q, to: vec![NOTARY] }, Output { bits: commitments, to: vec![PROVER, NOTARY] }],
         keep,
     }
 }
@@ -987,9 +991,9 @@ pub(crate) fn server_flight(p: &mut crate::session::SessionParty, records: Optio
 }
 
 /// The application keys: the notary hands over `Sa(ms)`; the garbled stage keeps the client key
-/// and IV, gives the notary `SATS xor pad` and both parties the commitment to `SATS`; the proof
-/// will cover the inner digests. Returns the commitment.
-pub(crate) fn application_keys(p: &mut crate::session::SessionParty) -> Result<[u8; 32]> {
+/// and IV, gives the notary `SATS xor pad ‖ CATS xor pad_c` and both parties the commitments to
+/// `SATS` and `CATS`; the proof will cover the inner digests. Returns the commitments.
+pub(crate) fn application_keys(p: &mut crate::session::SessionParty) -> Result<crate::quorum::SecretCommitments> {
     let me = p.party.me();
     let id = state(p)?.application_id.take();
     let (inputs, pad, sa) = if me == NOTARY {
@@ -1001,7 +1005,8 @@ pub(crate) fn application_keys(p: &mut crate::session::SessionParty) -> Result<[
         let sa: [u8; 32] = p.party.net.recv(NOTARY)?.try_into().map_err(|_| MpcError::Malformed("Sa(ms)"))?;
         let mut d = native_inner_digest(&sa, APPLICATION_LABELS[0], &h2).to_vec();
         d.extend_from_slice(&native_inner_digest(&sa, APPLICATION_LABELS[1], &h2));
-        let pad = p.party.prg.bytes(32);
+        // The pads on SATS and on CATS, in the order `finish_application` reads them.
+        let pad = p.party.prg.bytes(64);
         let mut inputs = bits_of(&d);
         inputs.extend(bits_of(&pad));
         d.zeroize();
@@ -1107,14 +1112,16 @@ mod tests {
         let (ma, mb) = states(&unhex(MS));
         let h2 = unhex(H2);
         let d2 = digests(&ma, APPLICATION_LABELS, &h2);
-        let pad = [0x5a; 32];
+        let (pad, pad_c) = ([0x5a; 32], [0xa5; 32]);
         let mut x = bits_of(&mb);
         x.extend(bits_of(&d2));
         x.extend(bits_of(&pad));
+        x.extend(bits_of(&pad_c));
         let (out, keep) = eval(&application_stage(&c), &x);
-        let sats = unhex(SATS);
-        assert_eq!(out[0], sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect::<Vec<_>>());
-        assert_eq!(out[1], crate::quorum::sats_commitment(&sats).to_vec());
+        let (sats, cats) = (unhex(SATS), unhex(CATS));
+        let masked = |s: &[u8], p: &[u8]| s.iter().zip(p).map(|(a, b)| a ^ b).collect::<Vec<_>>();
+        assert_eq!(out[0], [masked(&sats, &pad), masked(&cats, &pad_c)].concat());
+        assert_eq!(out[1], [crate::quorum::sats_commitment(&sats), crate::quorum::cats_commitment(&cats)].concat());
         let (key, iv) = tls13::traffic_keys(HashAlg::Sha256, &unhex(CATS), 32);
         assert_eq!(keep, [unhex(CATS), key, iv.to_vec(), d2.clone()].concat());
 
@@ -1151,6 +1158,7 @@ mod tests {
             server_key: [1; 32],
             req_commit: [2; 32],
             sats_commitment: [4; 32],
+            cats_commitment: [8; 32],
             seat_keys: [0; 32],
             request_template: [5; 32],
             context: [6; 32],

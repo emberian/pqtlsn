@@ -3,7 +3,11 @@
 //!
 //! After the handshake nobody can read the server's application data: `SATS_0` exists only as the
 //! prover's one-time pad and a Shamir `(t, N)` sharing of the padded secret among the notary
-//! seats, each of which has published a commitment to its share. The prover must first fix what
+//! seats, each of which has published a commitment to its share. `CATS_0`, the client's first
+//! application traffic secret, is held the same way (its own pad and its own sharing) and released
+//! with it: until then nobody can seal a request record outside the computation, and afterwards
+//! the prover can open its request records to a relying party against the statement's
+//! `cats_commit`. The prover must first fix what
 //! it is asking the notaries to attest (a [`Statement`]: the server name, the group and suite,
 //! the hello and handshake transcript hashes, SHTS, the server certificate, the request records
 //! it sent and the response *ciphertext* records it received) and collect at least `t`
@@ -54,6 +58,34 @@ pub fn sats_commitment(sats: &[u8]) -> [u8; 32] {
     pqtlsn_wire::digest::sats_commitment(&pqtlsn_crypto::keccak::Keccak256, sats)
 }
 
+/// `Keccak-256("pqtlsn/cats" || CATS_0)` ([`pqtlsn_wire::digest::cats_commitment`]): the
+/// commitment to `client_application_traffic_secret_0`, which the application stage outputs to
+/// every party beside [`sats_commitment`] (the Lean-emitted stage programs `appStage_eval`,
+/// `app384_eval`, and `catsCommit_eval` for the resumption engine) and the statement carries. A
+/// disclosed `CATS_0` that opens it opens every request record: those under `CATS_0`, and after a
+/// client `KeyUpdate` those under `CATS_1`, which `CATS_0` determines.
+#[must_use]
+pub fn cats_commitment(cats: &[u8]) -> [u8; 32] {
+    pqtlsn_wire::digest::cats_commitment(&pqtlsn_crypto::keccak::Keccak256, cats)
+}
+
+/// The two commitments an application stage outputs to every party.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecretCommitments {
+    /// [`sats_commitment`] of `server_application_traffic_secret_0`.
+    pub sats: [u8; 32],
+    /// [`cats_commitment`] of `client_application_traffic_secret_0`.
+    pub cats: [u8; 32],
+}
+
+/// A seat's commitment to its two release shares (of `SATS_0 xor pad` and of
+/// `CATS_0 xor pad_c`) under `salt`, which it broadcasts after the application stage and opens
+/// when it releases; [`pqtlsn_wire::digest::share_root`] of every seat's is in the statement.
+#[must_use]
+pub fn share_commitment(sid: &[u8; 32], seat: usize, sats_share: &[u8], cats_share: &[u8], salt: &[u8; 32]) -> [u8; 32] {
+    commitment(b"release-shares", sid, seat, &[sats_share, cats_share].concat(), salt)
+}
+
 /// `Keccak-256("pqtlsn/pad" || pad || salt)` ([`pqtlsn_wire::digest::pad_commitment`]): under
 /// deferred release, the commitment to the prover's pad on `SATS_0`, which the application
 /// stage outputs to every party (`PqTlsn.Circuit.Release.padCommit_eval`) and the statement
@@ -97,8 +129,10 @@ pub struct Statement {
     pub server_key: [u8; 32],
     /// [`request_commitment`] of the request records the session produced.
     pub req_commit: [u8; 32],
-    /// [`sats_commitment`] of the secret the seats release.
+    /// [`sats_commitment`] of the server secret the seats release.
     pub sats_commitment: [u8; 32],
+    /// [`cats_commitment`] of the client secret the seats release.
+    pub cats_commitment: [u8; 32],
     /// [`seat_keys_digest`] of every seat's ML-DSA-87 key, by seat index, as the session's roster
     /// holds them.
     pub seat_keys: [u8; 32],
@@ -326,6 +360,7 @@ pub fn signed_message(
         template: st.request_template,
         req_commit: st.req_commit,
         sats_commit: st.sats_commitment,
+        cats_commit: st.cats_commitment,
         seat_keys: st.seat_keys,
         share_root: pqtlsn_wire::digest::share_root(&h, share_commitments),
     };
@@ -346,19 +381,13 @@ pub fn signed_message(
             wire::Statement::Resumed(wire::Resumed { core, position: *position, resp_commit: *resp_commit })
         }
     };
-    let mut v = head.to_bytes().to_vec();
-    v.push(u8::try_from(st.server_name.len()).expect("a DNS name is at most 253 bytes"));
-    v.extend_from_slice(st.server_name.as_bytes());
-    if let Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, .. } = &st.part {
-        v.extend_from_slice(hello_hash);
-        v.extend_from_slice(handshake_hash);
-        v.extend_from_slice(server_handshake_traffic_secret);
-    }
-    v.extend_from_slice(&st.server_key);
-    for c in share_commitments {
-        v.extend_from_slice(c);
-    }
-    v
+    let transcript = match &st.part {
+        Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret, .. } => {
+            Some(pqtlsn_wire::signed::Transcript { hello_hash, handshake_hash, shts: server_handshake_traffic_secret })
+        }
+        Part::Resumed { .. } => None,
+    };
+    pqtlsn_wire::signed::encode(&head, st.server_name.as_bytes(), &st.server_key, transcript, share_commitments)
 }
 
 /// A [`signed_message`], parsed.
@@ -382,9 +411,14 @@ impl SignedMessage {
     /// [`pqtlsn_wire::statement::Statement::from_bytes`] accepts, and a tail whose digests are
     /// the ones the statement carries.
     pub fn parse(m: &[u8]) -> Result<Self> {
-        let bad = MpcError::Malformed("signed message");
-        let head = signed_part(m).ok_or(bad.clone())?;
-        let w = wire::Statement::from_bytes(head).map_err(|_| MpcError::Malformed("signed statement"))?;
+        use pqtlsn_wire::signed::{Signed, SignedError};
+        let p = Signed::parse(&Keccak256, m).map_err(|e| match e {
+            SignedError::Statement(_) => MpcError::Malformed("signed statement"),
+            SignedError::Suite => MpcError::Malformed("statement suite"),
+            SignedError::Length => MpcError::Malformed("signed message"),
+            SignedError::Digest => MpcError::Malformed("the signed statement's digests do not match the values carried"),
+        })?;
+        let w = p.statement;
         let c = *w.core();
         let group = NamedGroup::from_id(c.group).ok_or(MpcError::Malformed("statement group"))?;
         let suite = CipherSuite::from_id(c.suite).ok_or(MpcError::Malformed("statement suite"))?;
@@ -401,51 +435,33 @@ impl SignedMessage {
             }
             wire::Statement::Resumed(_) => (Engine::Resumption, 1, 1, RequestBinding::Prover, RequestSplit::Joint),
         };
-        let hl = match w {
-            wire::Statement::Shared(_) => suite.hash().out_len(),
-            wire::Statement::Resumed(_) => 0,
-        };
-        let tail = &m[head.len()..];
-        let n = usize::from(*tail.first().ok_or(bad.clone())?);
-        if tail.len() != 1 + n + 3 * hl + 32 + 32 * seats {
-            return Err(bad);
-        }
-        let server_name = String::from_utf8(tail[1..1 + n].to_vec()).map_err(|_| MpcError::Malformed("statement server name"))?;
-        let at = 1 + n;
-        let field = |i: usize| tail[at + i * hl..at + (i + 1) * hl].to_vec();
-        let k = at + 3 * hl;
-        let server_key: [u8; 32] = tail[k..k + 32].try_into().unwrap();
-        let share_commitments: Vec<[u8; 32]> = tail[k + 32..].chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
-        let h = Keccak256;
-        if pqtlsn_wire::digest::server_id(&h, server_name.as_bytes(), &server_key) != Some(c.server_id)
-            || pqtlsn_wire::digest::share_root(&h, &share_commitments) != c.share_root
-        {
-            return Err(MpcError::Malformed("the signed statement's digests do not match the values carried"));
-        }
-        let part = match w {
-            wire::Statement::Shared(s) => {
-                let (hello_hash, handshake_hash, shts) = (field(0), field(1), field(2));
-                if pqtlsn_wire::digest::transcript_id(&h, &hello_hash, &handshake_hash, &shts) != Some(s.transcript_id) {
-                    return Err(MpcError::Malformed("the signed statement's digests do not match the values carried"));
-                }
-                Part::Shared { hello_hash, handshake_hash, server_handshake_traffic_secret: shts, release: s.release }
-            }
-            wire::Statement::Resumed(r) => Part::Resumed { position: r.position, resp_commit: r.resp_commit },
+        let server_name = String::from_utf8(p.server_name.to_vec()).map_err(|_| MpcError::Malformed("statement server name"))?;
+        let part = match (w, p.transcript) {
+            (wire::Statement::Shared(s), Some(t)) => Part::Shared {
+                hello_hash: t.hello_hash.to_vec(),
+                handshake_hash: t.handshake_hash.to_vec(),
+                server_handshake_traffic_secret: t.shts.to_vec(),
+                release: s.release,
+            },
+            (wire::Statement::Resumed(r), None) => Part::Resumed { position: r.position, resp_commit: r.resp_commit },
+            _ => return Err(MpcError::Malformed("signed message")),
         };
         let statement = Statement {
             group,
             suite,
             time_unix: c.time_unix,
             server_name,
-            server_key,
+            server_key: p.server_key,
             req_commit: c.req_commit,
             sats_commitment: c.sats_commit,
+            cats_commitment: c.cats_commit,
             seat_keys: c.seat_keys,
             request_template: c.template,
             context: c.context,
             part,
         };
-        let parsed = Self { sid: c.sid, seats, threshold, engine, request_binding, request_split, share_commitments, statement };
+        let parsed =
+            Self { sid: c.sid, seats, threshold, engine, request_binding, request_split, share_commitments: p.shares().collect(), statement };
         debug_assert_eq!(parsed.to_bytes(), m);
         Ok(parsed)
     }
@@ -465,14 +481,9 @@ impl SignedMessage {
     }
 }
 
-/// One seat's signature on the signed message.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SeatSignature {
-    /// Seat index, `0..N`.
-    pub seat: usize,
-    /// ML-DSA-87 signature on [`signed_part`] under [`MLDSA_CONTEXT`].
-    pub signature: Vec<u8>,
-}
+/// One seat's signature on the signed message ([`pqtlsn_wire::receipt::SeatSignature`]): an
+/// ML-DSA-87 signature on [`signed_part`] under [`MLDSA_CONTEXT`].
+pub use pqtlsn_wire::receipt::SeatSignature;
 
 /// Number of distinct seats with a valid ML-DSA-87 signature on `message`'s signed part.
 #[must_use]
@@ -509,6 +520,9 @@ fn decode_signatures(b: &[u8]) -> Result<Vec<SeatSignature>> {
 pub struct Release {
     /// `server_application_traffic_secret_0`.
     pub server_application_traffic_secret: Vec<u8>,
+    /// `client_application_traffic_secret_0`: every request record opens under it (or, after a
+    /// client `KeyUpdate`, under the next secret it determines).
+    pub client_application_traffic_secret: Vec<u8>,
     /// The quorum certificate: at least `t` seat signatures.
     pub signatures: Vec<SeatSignature>,
     /// The exact bytes the seats sign (see [`signed_message`]).
@@ -577,6 +591,7 @@ impl SessionParty {
             server_key: self.server_key?,
             req_commit: self.request_commit()?,
             sats_commitment: self.sats_commitment?,
+            cats_commitment: self.cats_commitment?,
             seat_keys: seat_keys_digest(&self.roster[1..]),
             request_template: self.request_template.unwrap_or_default(),
             context: self.cfg.context,
@@ -687,20 +702,22 @@ impl SessionParty {
                 return Ok(ReleaseOutcome::NotReleased("fewer than t seats signed the statement"));
             }
             let hl = cfg.suite.hash().out_len();
-            let (mut good, mut rejected) = (Vec::new(), Vec::new());
+            let (mut good, mut good_c, mut rejected) = (Vec::new(), Vec::new(), Vec::new());
             for seat in 0..seats {
                 let msg = &released[seat + 1];
                 if msg.is_empty() {
                     continue; // withheld
                 }
-                if msg.len() != hl + 32 {
+                if msg.len() != 2 * hl + 32 {
                     rejected.push(seat);
                     continue;
                 }
-                let (share, salt) = msg.split_at(hl);
-                let c = commitment(b"sats-share", &sid, seat + 1, share, salt.try_into().unwrap());
+                let (share, rest) = msg.split_at(hl);
+                let (cats_share, salt) = rest.split_at(hl);
+                let c = share_commitment(&sid, seat + 1, share, cats_share, salt.try_into().unwrap());
                 if ct_eq(&c, &commitments[seat]) {
                     good.push((shamir::eval_point(seat), share.to_vec()));
+                    good_c.push((shamir::eval_point(seat), cats_share.to_vec()));
                 } else {
                     rejected.push(seat);
                 }
@@ -709,57 +726,25 @@ impl SessionParty {
                 return Ok(ReleaseOutcome::NotReleased("fewer than t seats released a share"));
             }
             let pad = self.sats_pad.clone().ok_or(MpcError::Protocol("the server traffic secret was already released"))?;
-            let committed = self.sats_commitment;
-            // The secret the statement commits to, or nothing: a wrong reconstruction beyond the
-            // decoding radius is caught here rather than handed to the caller.
-            let unpad = |mut secret: Vec<u8>| {
-                secret.iter_mut().zip(pad.iter()).for_each(|(s, p)| *s ^= p);
-                if Some(sats_commitment(&secret)) == committed {
-                    Some(secret)
-                } else {
-                    secret.zeroize();
-                    None
-                }
-            };
-            let decoded = shamir::gao_decode(&good, t);
-            let why = if decoded.is_err() { "too many wrong shares" } else { "the reconstructed secret does not match its commitment" };
-            let mut found = decoded.ok().and_then(|d| unpad(d.secret).map(|s| (s, d.corrupt)));
-            // Wrongly committed shares beyond the decoding radius (at most four seats: the radius
-            // is zero): the `t`-subsets that open to the committed secret, and of those the one
-            // whose polynomial agrees with the most shares. Two wrong shares can cancel at zero, so a
-            // subset holding them may open too; the true polynomial agrees with every right share.
-            if found.is_none() {
-                let mut best: Option<(usize, Vec<u8>, Vec<u8>)> = None;
-                for subset in subsets(good.len(), t) {
-                    let pts: Vec<(u8, Vec<u8>)> = subset.iter().map(|i| good[*i].clone()).collect();
-                    let Some(secret) = shamir::reconstruct(&pts, t).and_then(&unpad) else { continue };
-                    let off: Vec<u8> = good
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, sh)| {
-                            !subset.contains(i)
-                                && !matches!(shamir::gao_decode(&[pts.clone(), vec![(*sh).clone()]].concat(), t), Ok(d) if d.corrupt.is_empty())
-                        })
-                        .map(|(_, (x, _))| *x)
-                        .collect();
-                    if best.as_ref().is_none_or(|(n, _, _)| off.len() < *n) {
-                        best = Some((off.len(), secret, off));
-                    }
-                }
-                found = best.map(|(_, secret, off)| (secret, off));
-            }
-            for (_, share) in good.iter_mut() {
-                share.zeroize();
-            }
-            let Some((sats, corrupt)) = found else {
-                return Err(MpcError::Reconstruction(why));
-            };
-            if let Some(mut p) = self.sats_pad.take() {
+            let cats_pad = self.cats_pad.clone().ok_or(MpcError::Protocol("the client traffic secret was already released"))?;
+            let sats = recover(&mut good, t, &pad, |s| Some(sats_commitment(s)) == self.sats_commitment);
+            let cats = recover(&mut good_c, t, &cats_pad, |s| Some(cats_commitment(s)) == self.cats_commitment);
+            let ((sats, corrupt), (cats, _)) = (sats?, cats?);
+            for p in [self.sats_pad.take(), self.cats_pad.take()].into_iter().flatten() {
+                let mut p = p;
                 p.zeroize();
+            }
+            // After a key-update split the seats handed over CATS_1 when the response was
+            // committed; it must be the next secret of the released CATS_0.
+            if let Some(cats1) = self.client_update() {
+                if crate::keyupdate::next_traffic_secret(cfg.suite.hash(), &cats) != cats1 {
+                    return Err(MpcError::Reconstruction("the released client secret does not determine the CATS_1 the tail was sealed under"));
+                }
             }
             let corrected = corrupt.iter().map(|x| usize::from(*x) - 1).collect();
             Ok(ReleaseOutcome::Prover(Release {
                 server_application_traffic_secret: sats,
+                client_application_traffic_secret: cats,
                 signatures: receipts,
                 signed_message: message,
                 rejected_seats: rejected,
@@ -879,6 +864,7 @@ impl SessionParty {
                 if self.party.fault == Fault::WrongShareRelease {
                     msg[0] ^= 1;
                 }
+                msg.extend_from_slice(self.cats_share.as_ref().ok_or(MpcError::Protocol("no client secret share"))?);
                 msg.extend_from_slice(salt);
                 self.released = true;
                 msg
@@ -889,6 +875,53 @@ impl SessionParty {
             Ok(ReleaseOutcome::Seat { signed: message.is_some(), released: quorum })
         }
     }
+}
+
+/// The secret a set of released shares opens: the shares' polynomial at zero xor `pad`, which
+/// `committed` must accept; and the points of the shares found wrong. Wrong shares within Gao's
+/// decoding radius are corrected; beyond it (at most four seats: the radius is zero) the `t`-subsets
+/// that open to a committed secret are tried, and of those the one whose polynomial agrees with the
+/// most shares wins (two wrong shares can cancel at zero, so a subset holding them may open too;
+/// the true polynomial agrees with every right share). The shares are wiped.
+fn recover(good: &mut [(u8, Vec<u8>)], t: usize, pad: &[u8], committed: impl Fn(&[u8]) -> bool) -> Result<(Vec<u8>, Vec<u8>)> {
+    // The secret the statement commits to, or nothing: a wrong reconstruction beyond the decoding
+    // radius is caught here rather than handed to the caller.
+    let unpad = |mut secret: Vec<u8>| {
+        secret.iter_mut().zip(pad.iter()).for_each(|(s, p)| *s ^= p);
+        if committed(&secret) {
+            Some(secret)
+        } else {
+            secret.zeroize();
+            None
+        }
+    };
+    let decoded = shamir::gao_decode(good, t);
+    let why = if decoded.is_err() { "too many wrong shares" } else { "the reconstructed secret does not match its commitment" };
+    let mut found = decoded.ok().and_then(|d| unpad(d.secret).map(|s| (s, d.corrupt)));
+    if found.is_none() {
+        let mut best: Option<(usize, Vec<u8>, Vec<u8>)> = None;
+        for subset in subsets(good.len(), t) {
+            let pts: Vec<(u8, Vec<u8>)> = subset.iter().map(|i| good[*i].clone()).collect();
+            let Some(secret) = shamir::reconstruct(&pts, t).and_then(&unpad) else { continue };
+            let off: Vec<u8> = good
+                .iter()
+                .enumerate()
+                .filter(|(i, sh)| {
+                    !subset.contains(i)
+                        && !matches!(shamir::gao_decode(&[pts.clone(), vec![(*sh).clone()]].concat(), t), Ok(d) if d.corrupt.is_empty())
+                })
+                .map(|(_, (x, _))| *x)
+                .collect();
+            if best.as_ref().is_none_or(|(n, _, _)| off.len() < *n) {
+                best = Some((off.len(), secret, off));
+            }
+        }
+        found = best.map(|(_, secret, off)| (secret, off));
+    }
+    for (_, share) in good.iter_mut() {
+        share.zeroize();
+    }
+    found.ok_or(MpcError::Reconstruction(why))
 }
 
 /// Every `k`-subset of `0..n`, as ascending indices, in lexicographic order.
@@ -1055,17 +1088,21 @@ mod tests {
         let mut s = Session::unprepared(cfg, policy).unwrap();
         let mut prg = Prg::from_os();
         let (sats, pad) = (prg.bytes(32), prg.bytes(32));
+        let (cats, cats_pad) = (prg.bytes(32), prg.bytes(32));
         let q: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
+        let qc: Vec<u8> = cats.iter().zip(&cats_pad).map(|(a, b)| a ^ b).collect();
         let mut shares = shamir::share(&q, t, seats, &mut prg);
+        let cats_shares = shamir::share(&qc, t, seats, &mut prg);
         for b in bad {
             shares[*b][7] ^= 0x40;
         }
         let sid = s.parties[0].party.sid;
         let mut coms = Vec::new();
-        for (j, share) in shares.into_iter().enumerate() {
+        for (j, (share, cats_share)) in shares.into_iter().zip(cats_shares).enumerate() {
             let salt = prg.seed();
-            coms.push(commitment(b"sats-share", &sid, j + 1, &share, &salt));
+            coms.push(share_commitment(&sid, j + 1, &share, &cats_share, &salt));
             s.parties[j + 1].sats_share = Some((share, salt));
+            s.parties[j + 1].cats_share = Some(cats_share);
         }
         for p in &mut s.parties {
             p.share_commitments = Some(coms.clone());
@@ -1079,8 +1116,10 @@ mod tests {
             p.server_chain = Some(chain.clone());
             p.resp_commit = Some([RESP; 32]);
             p.sats_commitment = Some(sats_commitment(&sats));
+            p.cats_commitment = Some(cats_commitment(&cats));
         }
         s.parties[0].sats_pad = Some(pad);
+        s.parties[0].cats_pad = Some(cats_pad);
         (s, sats)
     }
 
@@ -1090,6 +1129,7 @@ mod tests {
             server_key: p.server_key.unwrap(),
             context: p.cfg.context,
             seat_keys: seat_keys_digest(&p.roster[1..]),
+            cats_commitment: p.cats_commitment.unwrap(),
             ..statement_with(p.sats_commitment.unwrap(), resp, p.request_commit().unwrap())
         };
         if p.cfg.release.deferred() {
@@ -1101,6 +1141,7 @@ mod tests {
     fn statement_with(sats_commitment: [u8; 32], resp: u8, req_commit: [u8; 32]) -> Statement {
         Statement {
             sats_commitment,
+            cats_commitment: [7; 32],
             seat_keys: [0; 32],
             group: NamedGroup::MlKem1024,
             suite: CipherSuite::ChaCha20Poly1305Sha256,
@@ -1165,7 +1206,8 @@ mod tests {
         let padded: Vec<u8> = sats.iter().zip(&pad).map(|(a, b)| a ^ b).collect();
         let sid = s.parties[0].party.sid;
         let salt = prg.seed();
-        let coms = vec![commitment(b"sats-share", &sid, 1, &padded, &salt)];
+        let cats_share = s.parties[1].cats_share.clone().unwrap();
+        let coms = vec![share_commitment(&sid, 1, &padded, &cats_share, &salt)];
         s.parties[1].sats_share = Some((padded, salt));
         s.parties[0].sats_pad = Some(pad.clone());
         s.parties[0].pad_salt = Some(pad_salt);

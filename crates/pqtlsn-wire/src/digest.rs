@@ -5,6 +5,8 @@ use crate::Keccak;
 
 /// Domain of [`sats_commitment`].
 pub const SATS_DOMAIN: &[u8] = b"pqtlsn/sats";
+/// Domain of [`cats_commitment`].
+pub const CATS_DOMAIN: &[u8] = b"pqtlsn/cats";
 /// Domain of [`pad_commitment`].
 pub const PAD_DOMAIN: &[u8] = b"pqtlsn/pad";
 /// Domain of [`masked_commitment`].
@@ -29,6 +31,18 @@ pub const SHARES_DOMAIN: &[u8] = b"pqtlsn/shares";
 #[must_use]
 pub fn sats_commitment<H: Keccak>(h: &H, sats: &[u8]) -> [u8; 32] {
     h.hashv(&[SATS_DOMAIN, sats])
+}
+
+/// `Keccak-256("pqtlsn/cats" || CATS_0)`: the commitment to `client_application_traffic_secret_0`
+/// (32 or 48 bytes), computed inside the computation by the application stage beside
+/// [`sats_commitment`] and carried in the statement. Every request record opens under `CATS_0` or,
+/// after a client `KeyUpdate`, under `CATS_1 = HKDF-Expand-Label(CATS_0, "traffic upd", "", Hl)`,
+/// which `CATS_0` determines; so a disclosed `CATS_0` that opens this commitment opens the request
+/// records on both sides of a key-update split, and nobody has to search for a key under which
+/// they happen to open. The prover receives `CATS_0` after the response is committed.
+#[must_use]
+pub fn cats_commitment<H: Keccak>(h: &H, cats: &[u8]) -> [u8; 32] {
+    h.hashv(&[CATS_DOMAIN, cats])
 }
 
 /// `Keccak-256("pqtlsn/pad" || pad || salt)`: under chain-ordered release, the commitment to the
@@ -150,6 +164,13 @@ mod tests {
         let e = H.hash(b"");
         assert_eq!(e[..4], [0xc5, 0xd2, 0x46, 0x01]);
         assert_ne!(e, pqtlsn_crypto::keccak::sha3_256(b""));
+    }
+
+    #[test]
+    fn the_two_secret_commitments_are_domain_separated() {
+        let s = [9u8; 32];
+        assert_ne!(sats_commitment(&H, &s), cats_commitment(&H, &s));
+        assert_eq!(cats_commitment(&H, &s), H.hashv(&[b"pqtlsn/cats", &s]));
     }
 
     #[test]

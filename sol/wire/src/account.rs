@@ -568,7 +568,7 @@ pub mod request {
     /// The key that committed: zero until `Commit` (and again after `Reopen`). The statement's
     /// context names it ([`crate::context`]), so only it could commit that statement.
     pub const SUBMITTER: usize = 184; // 32
-    /// Keccak-256 of the statement's 355 bytes ([`pqtlsn_wire::statement::Statement::digest`]), set
+    /// Keccak-256 of the statement's 387 bytes ([`pqtlsn_wire::statement::Statement::digest`]), set
     /// at commit: what the seat's endorsement names ([`crate::release::Endorsement::statement_digest`]).
     pub const STATEMENT_DIGEST: usize = 216; // 32
     /// The response records' commitment `R`, set at commit.

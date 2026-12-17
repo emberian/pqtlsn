@@ -181,3 +181,15 @@ pub type Result<T> = core::result::Result<T, MpcError>;
 pub(crate) fn cheat<T>(check: Check, peer: usize) -> Result<T> {
     Err(MpcError::Cheat { check, peer: Some(peer) })
 }
+
+impl From<pqtlsn_wire::receipt::ReceiptError> for MpcError {
+    fn from(e: pqtlsn_wire::receipt::ReceiptError) -> Self {
+        use pqtlsn_wire::receipt::ReceiptError;
+        Self::Malformed(match e {
+            ReceiptError::Magic => "receipt magic",
+            ReceiptError::StatementKind => "receipt statement kind",
+            ReceiptError::Truncated => "receipt truncated",
+            ReceiptError::Trailing => "bytes after the receipt",
+        })
+    }
+}

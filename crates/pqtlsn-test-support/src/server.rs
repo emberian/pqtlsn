@@ -201,6 +201,8 @@ pub struct Seen {
     pub client_finished_ok: bool,
     /// `server_application_traffic_secret_0` as the server derived it.
     pub sats: Vec<u8>,
+    /// `client_application_traffic_secret_0` as the server derived it.
+    pub cats: Vec<u8>,
     /// Client `KeyUpdate` messages followed while reading the request.
     pub client_updates: usize,
     /// The application data the server sent, in order.
@@ -426,6 +428,7 @@ fn run(
     let alg = suite.hash();
     let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
     seen.sats = sats.clone();
+    seen.cats = cats.clone();
     *SATS_ORACLE.lock().unwrap() = Some(sats.clone());
     if client_finished(s, suite, &chts, &transcript, seen)?.is_none() {
         return Ok(());
@@ -920,6 +923,7 @@ fn resume(
     let ms = tls13::master_secret(alg, &hs);
     let (cats, sats) = tls13::application_traffic_secrets(alg, &ms, &alg.hash(&transcript));
     r.resumed.sats = sats.clone();
+    r.resumed.cats = cats.clone();
     if client_finished(s, suite, &chts, &transcript, &mut r.resumed)?.is_none() || !r.resumed.client_finished_ok {
         return Ok(());
     }

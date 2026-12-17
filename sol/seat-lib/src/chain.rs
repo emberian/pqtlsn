@@ -4112,6 +4112,7 @@ mod tests {
             server_key: [4; 32],
             req_commit: [5; 32],
             sats_commitment: [7; 32],
+            cats_commitment: [9; 32],
             seat_keys: [0; 32],
             request_template: [8; 32],
             context: session_context(&Cluster::default(), request, submitter, seat),

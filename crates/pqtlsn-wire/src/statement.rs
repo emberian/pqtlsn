@@ -1,10 +1,10 @@
-//! `pqtlsn/statement`, version 1: what the notary seats sign about a session. Fixed width,
+//! `pqtlsn/statement`, version 2: what the notary seats sign about a session. Fixed width,
 //! integers little-endian. ML-DSA-87 signs it under the context [`MLDSA_CONTEXT`].
 //!
 //! | offset | bytes | field |
 //! |---|---|---|
 //! | 0 | 16 | [`TAG`] `"pqtlsn/statement"` |
-//! | 16 | 1 | [`VERSION`], 1 |
+//! | 16 | 1 | [`VERSION`], 2 |
 //! | 17 | 1 | [`Kind`]: 1 shared handshake, relayed release; 2 shared handshake, deferred release; 3 partitioned resumption; 4 shared handshake, sealed release |
 //! | 18 | 32 | `sid`: the session id |
 //! | 50 | 32 | `context`: 32 bytes the session signs and never interprets (`Config::context`) |
@@ -15,16 +15,17 @@
 //! | 126 | 32 | `template`: the request as every seat checked it ([`crate::digest::template_digest`]) |
 //! | 158 | 32 | `req_commit`: [`crate::records::commitment`] of the request records |
 //! | 190 | 32 | `sats_commit` ([`crate::digest::sats_commitment`]) |
-//! | 222 | 32 | `seat_keys` ([`crate::digest::seat_keys`]) |
-//! | 254 | 32 | `share_root` ([`crate::digest::share_root`]) |
-//! | 286 | | the kind's part |
+//! | 222 | 32 | `cats_commit` ([`crate::digest::cats_commitment`]) |
+//! | 254 | 32 | `seat_keys` ([`crate::digest::seat_keys`]) |
+//! | 286 | 32 | `share_root` ([`crate::digest::share_root`]) |
+//! | 318 | | the kind's part |
 //!
 //! | kind | part | length |
 //! |---|---|---|
-//! | 1 [`Kind::SharedRelayed`] | engine, binding, split, seats, threshold (1 each), `transcript_id` (32), `resp_commit` (32) | 355 |
-//! | 2 [`Kind::SharedDeferred`] | the same five bytes, `transcript_id`, `pad_commit` (32) | 355 |
-//! | 3 [`Kind::Resumed`] | `position` ([`NotaryPosition`], 1), `resp_commit` (32) | 319 |
-//! | 4 [`Kind::SharedSealed`] | the same five bytes, `transcript_id`, `masked_commit` (32) | 355 |
+//! | 1 [`Kind::SharedRelayed`] | engine, binding, split, seats, threshold (1 each), `transcript_id` (32), `resp_commit` (32) | 387 |
+//! | 2 [`Kind::SharedDeferred`] | the same five bytes, `transcript_id`, `pad_commit` (32) | 387 |
+//! | 3 [`Kind::Resumed`] | `position` ([`NotaryPosition`], 1), `resp_commit` (32) | 351 |
+//! | 4 [`Kind::SharedSealed`] | the same five bytes, `transcript_id`, `masked_commit` (32) | 387 |
 //!
 //! No field is zero by convention: a relayed statement has no pad commitment, a deferred one no
 //! response commitment, a sealed one no pad commitment, a resumed one no transcript, no engine
@@ -45,20 +46,30 @@
 //! never posts the pad (it seals it to a recipient): `masked_commit` is
 //! `Keccak-256("pqtlsn/masked" ‖ SATS_0 ⊕ pad)` ([`crate::digest::masked_commitment`]), computed in
 //! the MPC, so the application can take the seat's release without the pad.
+//!
+//! `sats_commit` and `cats_commit` commit to the two first application traffic secrets,
+//! `server_application_traffic_secret_0` and `client_application_traffic_secret_0`, each computed
+//! inside the computation that derived the secret, so no party chooses either. Neither TLS 1.3 AEAD
+//! commits to its key; these do, for every record of their direction: a client `KeyUpdate`'s next
+//! secret `CATS_1 = HKDF-Expand-Label(CATS_0, "traffic upd", "", Hl)` is a public function of
+//! `CATS_0`, so one commitment binds the request records on both sides of a key-update split. The
+//! prover receives `CATS_0`, like `SATS_0`, only after the response is committed
+//! (`pqtlsn_mpc::quorum`), so it can open its request records to a relying party and cannot seal
+//! records of its own while the server is answering.
 
 use crate::Keccak;
 
 /// The statement's first 16 bytes.
 pub const TAG: [u8; 16] = *b"pqtlsn/statement";
 /// The version byte.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The ML-DSA-87 context string the seats sign the statement under.
-pub const MLDSA_CONTEXT: &[u8] = b"pqtlsn/statement/v1";
+pub const MLDSA_CONTEXT: &[u8] = b"pqtlsn/statement/v2";
 
 /// How far `time_unix` may be from a seat's clock, in seconds, for the seat to sign the statement.
 pub const STATEMENT_TIME_SKEW: u64 = 120;
 /// Bytes before the kind's part.
-pub const HEAD_LEN: usize = 286;
+pub const HEAD_LEN: usize = 318;
 /// Length of a kind 1, 2 or 4 statement.
 pub const SHARED_LEN: usize = HEAD_LEN + 5 + 32 + 32;
 /// Length of a kind 3 statement.
@@ -148,6 +159,7 @@ pub struct Core {
     pub template: [u8; 32],
     pub req_commit: [u8; 32],
     pub sats_commit: [u8; 32],
+    pub cats_commit: [u8; 32],
     pub seat_keys: [u8; 32],
     pub share_root: [u8; 32],
 }
@@ -323,22 +335,24 @@ impl Statement {
         b[126..158].copy_from_slice(&c.template);
         b[158..190].copy_from_slice(&c.req_commit);
         b[190..222].copy_from_slice(&c.sats_commit);
-        b[222..254].copy_from_slice(&c.seat_keys);
-        b[254..286].copy_from_slice(&c.share_root);
+        b[222..254].copy_from_slice(&c.cats_commit);
+        b[254..286].copy_from_slice(&c.seat_keys);
+        b[286..318].copy_from_slice(&c.share_root);
+        const P: usize = HEAD_LEN;
         match self {
             Self::Shared(s) => {
-                b[286] = s.engine;
-                b[287] = s.binding;
-                b[288] = s.split;
-                b[289] = s.seats;
-                b[290] = s.threshold;
-                b[291..323].copy_from_slice(&s.transcript_id);
+                b[P] = s.engine;
+                b[P + 1] = s.binding;
+                b[P + 2] = s.split;
+                b[P + 3] = s.seats;
+                b[P + 4] = s.threshold;
+                b[P + 5..P + 37].copy_from_slice(&s.transcript_id);
                 let (Release::Relayed { resp_commit: x } | Release::Deferred { pad_commit: x } | Release::Sealed { masked_commit: x }) = s.release;
-                b[323..355].copy_from_slice(&x);
+                b[P + 37..P + 69].copy_from_slice(&x);
             }
             Self::Resumed(r) => {
-                b[286] = r.position as u8;
-                b[287..319].copy_from_slice(&r.resp_commit);
+                b[P] = r.position as u8;
+                b[P + 1..P + 33].copy_from_slice(&r.resp_commit);
             }
         }
         Encoded { buf: b, len: kind.encoded_len() }
@@ -372,14 +386,16 @@ impl Statement {
             template: arr(b, 126),
             req_commit: arr(b, 158),
             sats_commit: arr(b, 190),
-            seat_keys: arr(b, 222),
-            share_root: arr(b, 254),
+            cats_commit: arr(b, 222),
+            seat_keys: arr(b, 254),
+            share_root: arr(b, 286),
         };
+        const P: usize = HEAD_LEN;
         if kind == Kind::Resumed {
-            let position = NotaryPosition::from_byte(b[286]).ok_or(StatementError::Position)?;
-            return Ok(Self::Resumed(Resumed { core, position, resp_commit: arr(b, 287) }));
+            let position = NotaryPosition::from_byte(b[P]).ok_or(StatementError::Position)?;
+            return Ok(Self::Resumed(Resumed { core, position, resp_commit: arr(b, P + 1) }));
         }
-        let (engine, binding, split, seats, threshold) = (b[286], b[287], b[288], b[289], b[290]);
+        let (engine, binding, split, seats, threshold) = (b[P], b[P + 1], b[P + 2], b[P + 3], b[P + 4]);
         if !matches!(engine, ENGINE_AUTHENTICATED | ENGINE_ASYMMETRIC) {
             return Err(StatementError::Engine);
         }
@@ -390,7 +406,7 @@ impl Statement {
         if t == 0 || t > n || 2 * t <= n || seats > MAX_SEATS || binding > seats {
             return Err(StatementError::Quorum);
         }
-        let x = arr(b, 323);
+        let x = arr(b, P + 37);
         let release = if kind == Kind::SharedRelayed {
             Release::Relayed { resp_commit: x }
         } else {
@@ -403,7 +419,7 @@ impl Statement {
                 Release::Deferred { pad_commit: x }
             }
         };
-        Ok(Self::Shared(Shared { core, engine, binding, split, seats, threshold, transcript_id: arr(b, 291), release }))
+        Ok(Self::Shared(Shared { core, engine, binding, split, seats, threshold, transcript_id: arr(b, P + 5), release }))
     }
 
     /// `Keccak-256` of the encoded statement: what an application that stores or signs over a
@@ -430,6 +446,7 @@ mod tests {
             template: [8; 32],
             req_commit: [9; 32],
             sats_commit: [7; 32],
+            cats_commit: [16; 32],
             seat_keys: [14; 32],
             share_root: [10; 32],
         }
@@ -460,16 +477,19 @@ mod tests {
 
     #[test]
     fn lengths_and_offsets() {
-        assert_eq!((SHARED_LEN, RESUMED_LEN), (355, 319));
+        assert_eq!((SHARED_LEN, RESUMED_LEN), (387, 351));
         let [a, b, c, d] = samples();
-        assert_eq!((a.to_bytes().len(), b.to_bytes().len(), c.to_bytes().len(), d.to_bytes().len()), (355, 355, 319, 355));
+        assert_eq!((a.to_bytes().len(), b.to_bytes().len(), c.to_bytes().len(), d.to_bytes().len()), (387, 387, 351, 387));
         let sealed = d.to_bytes();
-        assert_eq!(&sealed[..18], b"pqtlsn/statement\x01\x04");
-        assert_eq!(&sealed[323..355], &[15; 32]);
+        assert_eq!(&sealed[..18], b"pqtlsn/statement\x02\x04");
+        assert_eq!(&sealed[355..387], &[15; 32]);
         let e = b.to_bytes();
-        assert_eq!(&e[..18], b"pqtlsn/statement\x01\x02");
+        assert_eq!(&e[..18], b"pqtlsn/statement\x02\x02");
         assert_eq!(&e[50..82], &[4; 32]);
-        assert_eq!(&e[323..355], &[13; 32]);
+        assert_eq!(&e[190..222], &[7; 32]);
+        assert_eq!(&e[222..254], &[16; 32]);
+        assert_eq!(&e[355..387], &[13; 32]);
+        assert_eq!(&c.to_bytes()[319..351], &[12; 32]);
         assert_eq!(kind_of(&e), Some(Kind::SharedDeferred));
         let mut message = e.to_vec();
         message.extend_from_slice(b"tail");
@@ -555,17 +575,17 @@ mod tests {
         }
         let [_, d, r, _] = samples();
         let mut b = d.to_bytes().to_vec();
-        b[16] = 2;
-        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Version));
         b[16] = 1;
+        assert_eq!(Statement::from_bytes(&b), Err(StatementError::Version), "version 1 had no client secret commitment");
+        b[16] = 2;
         b[17] = 5;
         assert_eq!(Statement::from_bytes(&b), Err(StatementError::Kind));
         b[17] = 3;
         assert_eq!(Statement::from_bytes(&b), Err(StatementError::Length), "a shared part read as resumed");
         let mut b = r.to_bytes().to_vec();
-        b[286] = 0;
+        b[HEAD_LEN] = 0;
         assert_eq!(Statement::from_bytes(&b), Err(StatementError::Position));
-        b[286] = 1;
+        b[HEAD_LEN] = 1;
         b[17] = 1;
         assert_eq!(Statement::from_bytes(&b), Err(StatementError::Length), "a resumed part read as shared");
     }

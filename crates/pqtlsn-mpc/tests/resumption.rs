@@ -18,7 +18,7 @@ use pqtlsn_mpc::quorum::{server_key_digest, signed_part, verify_release, Part, S
 use pqtlsn_mpc::receipt::Attested;
 use pqtlsn_mpc::resumption::Cheat;
 use pqtlsn_mpc::session::{Config, Engine, Mode};
-use pqtlsn_mpc::{ClearEngine, Receipt, Session};
+use pqtlsn_mpc::{ClearEngine, Disclose, Receipt, ReceiptExt, Session};
 use pqtlsn_wire::statement::{Kind, NotaryPosition, Statement as WireStatement};
 
 const REQUEST: &[u8] = b"GET /balance HTTP/1.1\r\nHost: notary.test\r\nAuthorization: Bearer s3cr3t-t0k3n-xyz\r\nConnection: close\r\n\r\n";
@@ -65,7 +65,7 @@ fn resumption_session(group: NamedGroup) {
     assert_eq!(&wire.to_bytes()[..], head);
     assert_eq!(wire.resp_commit(), m.statement.resp_commit());
     assert_eq!(Some(m.statement.server_key), server_key_digest(&n.flight.certificate_chain));
-    let receipt = Receipt::new(&n, session.seat_keys(), true);
+    let receipt = Receipt::new(&n, session.seat_keys(), Disclose::ALL);
     assert_eq!(receipt.hellos, None, "no hellos leave the prover");
     let v = Receipt::from_bytes(&receipt.to_bytes()).unwrap().verify().unwrap();
     assert_eq!(v.attested, Attested::Resumed { privacy: NotaryPosition::OffPath });
@@ -237,7 +237,7 @@ fn a_remote_resumption_session_gets_a_kind_three_receipt() {
     assert_eq!(report.signed.as_deref(), Some(&n.release.signed_message[..]), "the seat signed the receipt's statement");
     let head = signed_part(&n.release.signed_message).unwrap();
     assert_eq!(WireStatement::from_bytes(head).unwrap().kind(), Kind::Resumed);
-    let receipt = Receipt::new(&n, r.seat_keys, true);
+    let receipt = Receipt::new(&n, r.seat_keys, Disclose::ALL);
     assert_eq!(receipt.hellos, None, "no hellos leave the prover");
     let v = Receipt::from_bytes(&receipt.to_bytes()).unwrap().verify().unwrap();
     assert_eq!(v.attested, Attested::Resumed { privacy: NotaryPosition::OffPath });

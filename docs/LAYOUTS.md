@@ -236,12 +236,12 @@ Length: 339 bytes.
 
 ### Statement `pqtlsn/statement` kinds 1, 2 and 4
 
-`pqtlsn_wire::statement::Statement`, the notary's statement, tag `pqtlsn/statement`, version 1. The seats sign these bytes with ML-DSA-87 under the context `pqtlsn/statement/v1`. Kind 1 (relayed release), kind 2 (deferred release) and kind 4 (sealed release: the last field is `Keccak-256("pqtlsn/masked" || masked)`, the seat's masked secret committed in the computation) share this layout; at most 4 seats, one under deferred and sealed release. The program takes kind 2 for a public request and kind 4 for a sealed one (`Commit`), and names it by its Keccak-256 (`statement_digest`, inside the seat's endorsement).
+`pqtlsn_wire::statement::Statement`, the notary's statement, tag `pqtlsn/statement`, version 2. The seats sign these bytes with ML-DSA-87 under the context `pqtlsn/statement/v2`. Kind 1 (relayed release), kind 2 (deferred release) and kind 4 (sealed release: the last field is `Keccak-256("pqtlsn/masked" || masked)`, the seat's masked secret committed in the computation) share this layout; at most 4 seats, one under deferred and sealed release. The program takes kind 2 for a public request and kind 4 for a sealed one (`Commit`), and names it by its Keccak-256 (`statement_digest`, inside the seat's endorsement).
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 16 | `tag` | 16 |
-| 16 | 1 | `version` | u8 (1) |
+| 16 | 1 | `version` | u8 (2) |
 | 17 | 1 | `kind` | u8 (1 relayed, 2 deferred, 4 sealed) |
 | 18 | 32 | `sid` | 32 |
 | 50 | 32 | `context` | 32 (sol-pqtlsn: `context::context`, below) |
@@ -252,17 +252,18 @@ Length: 339 bytes.
 | 126 | 32 | `template` | 32 |
 | 158 | 32 | `req_commit` | 32 |
 | 190 | 32 | `sats_commit` | 32 |
-| 222 | 32 | `seat_keys` | 32 |
-| 254 | 32 | `share_root` | 32 |
-| 286 | 1 | `engine` | u8 (1 authenticated, 2 asymmetric) |
-| 287 | 1 | `binding` | u8 (0 prover held the connection, k seat k) |
-| 288 | 1 | `split` | u8 (0 joint) |
-| 289 | 1 | `seats` | u8 (N) |
-| 290 | 1 | `threshold` | u8 (t) |
-| 291 | 32 | `transcript_id` | 32 |
-| 323 | 32 | `pad_commit` | 32 (kind 2; kind 1: `resp_commit`; kind 4: `masked_commit`) |
+| 222 | 32 | `cats_commit` | 32 |
+| 254 | 32 | `seat_keys` | 32 |
+| 286 | 32 | `share_root` | 32 |
+| 318 | 1 | `engine` | u8 (1 authenticated, 2 asymmetric) |
+| 319 | 1 | `binding` | u8 (0 prover held the connection, k seat k) |
+| 320 | 1 | `split` | u8 (0 joint) |
+| 321 | 1 | `seats` | u8 (N) |
+| 322 | 1 | `threshold` | u8 (t) |
+| 323 | 32 | `transcript_id` | 32 |
+| 355 | 32 | `pad_commit` | 32 (kind 2; kind 1: `resp_commit`; kind 4: `masked_commit`) |
 
-Length: 355 bytes.
+Length: 387 bytes.
 
 ### Statement `pqtlsn/statement` kind 3
 
@@ -271,7 +272,7 @@ A partitioned resumption. Never the program's: `Commit` refuses it.
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 16 | `tag` | 16 |
-| 16 | 1 | `version` | u8 (1) |
+| 16 | 1 | `version` | u8 (2) |
 | 17 | 1 | `kind` | u8 (3) |
 | 18 | 32 | `sid` | 32 |
 | 50 | 32 | `context` | 32 (sol-pqtlsn: `context::context`, below) |
@@ -282,12 +283,13 @@ A partitioned resumption. Never the program's: `Commit` refuses it.
 | 126 | 32 | `template` | 32 |
 | 158 | 32 | `req_commit` | 32 |
 | 190 | 32 | `sats_commit` | 32 |
-| 222 | 32 | `seat_keys` | 32 |
-| 254 | 32 | `share_root` | 32 |
-| 286 | 1 | `position` | u8 (1 off the connection's path) |
-| 287 | 32 | `resp_commit` | 32 |
+| 222 | 32 | `cats_commit` | 32 |
+| 254 | 32 | `seat_keys` | 32 |
+| 286 | 32 | `share_root` | 32 |
+| 318 | 1 | `position` | u8 (1 off the connection's path) |
+| 319 | 32 | `resp_commit` | 32 |
 
-Length: 319 bytes.
+Length: 351 bytes.
 
 ### Session context
 
@@ -307,7 +309,7 @@ Length: 128 bytes.
 
 ### Seat endorsement message
 
-`pqtlsn_sol_wire::release::Endorsement`: what the serving seat signs once per session, before the prover's commitment. These are `Endorsement::to_bytes` (how a serving process hands it to its signer). The Jorts Everyday80 signature (one leaf) is over `Keccak-256("sol-pqtlsn/endorse/v3" || program_id || request || instance || attempt || seat || statement_digest || resp_commit || lock || commit_by)`, integers little-endian: the request's instance and attempt, the statement (`statement_digest`, Keccak-256 of its 355 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), the release lock and the seat's commit-by slot. The lock is `Keccak-256("sol-pqtlsn/release-lock/v1" || token)` of a 32-byte token the seat journals with its masked secret before the signature leaves, and reveals in its `Release`.
+`pqtlsn_sol_wire::release::Endorsement`: what the serving seat signs once per session, before the prover's commitment. These are `Endorsement::to_bytes` (how a serving process hands it to its signer). The Jorts Everyday80 signature (one leaf) is over `Keccak-256("sol-pqtlsn/endorse/v3" || program_id || request || instance || attempt || seat || statement_digest || resp_commit || lock || commit_by)`, integers little-endian: the request's instance and attempt, the statement (`statement_digest`, Keccak-256 of its 387 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), the release lock and the seat's commit-by slot. The lock is `Keccak-256("sol-pqtlsn/release-lock/v1" || token)` of a 32-byte token the seat journals with its masked secret before the signature leaves, and reveals in its `Release`.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
@@ -357,28 +359,28 @@ The first data byte is the tag. Account lists are in the doc comment of each tag
 
 ### `COMMIT` data
 
-`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes), the prover's pad and the salt that open its pad commitment. The seat's endorsement is in the buffer; `R`, the Keccak-256 of the buffer's records, is the program's own hash of them.
+`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 387 bytes), the prover's pad and the salt that open its pad commitment. The seat's endorsement is in the buffer; `R`, the Keccak-256 of the buffer's records, is the program's own hash of them.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 1 | `tag` | u8 |
-| 1 | 355 | `statement` | 355 (`pqtlsn/statement` kind 2) |
-| 356 | 32 | `pad` | 32 |
-| 388 | 32 | `salt` | 32 |
+| 1 | 387 | `statement` | 387 (`pqtlsn/statement` kind 2) |
+| 388 | 32 | `pad` | 32 |
+| 420 | 32 | `salt` | 32 |
 
-Length: 420 bytes.
+Length: 452 bytes.
 
 ### `COMMIT` data of a sealed request
 
-`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and the statement digest; the program stores it and never reads it). No pad is posted.
+`ix::commit_sealed`: a kind-4 statement (387 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and the statement digest; the program stores it and never reads it). No pad is posted.
 
 | offset | bytes | field | type |
 |---:|---:|---|---|
 | 0 | 1 | `tag` | u8 |
-| 1 | 355 | `statement` | 355 (`pqtlsn/statement` kind 4) |
-| 356 | 80 | `sealed_pad` | 80 |
+| 1 | 387 | `statement` | 387 (`pqtlsn/statement` kind 4) |
+| 388 | 80 | `sealed_pad` | 80 |
 
-Length: 436 bytes.
+Length: 468 bytes.
 
 ### `WRITE` data
 
@@ -449,8 +451,8 @@ Length: 65 bytes.
 
 | constant | value |
 |---|---:|
-| `statement::SHARED_LEN` (kinds 1 and 2) | 355 |
-| `statement::RESUMED_LEN` (kind 3) | 319 |
+| `statement::SHARED_LEN` (kinds 1 and 2) | 387 |
+| `statement::RESUMED_LEN` (kind 3) | 351 |
 | `statement::MAX_SEATS` | 4 |
 | `context::ADMISSION_LEN` | 128 |
 | `jorts::PK_LEN` | 40 |
@@ -461,8 +463,8 @@ Length: 65 bytes.
 | `release::MASKED_LEN` | 32 |
 | `release::TOKEN_LEN` | 32 |
 | `release::ENDORSEMENT_LEN` (lock, commit-by slot and signature, in the buffer) | 1028 |
-| `ix::COMMIT_LEN` | 420 |
-| `ix::COMMIT_SEALED_LEN` (a sealed request's: the pad sealed in the pad and salt's place) | 436 |
+| `ix::COMMIT_LEN` | 452 |
+| `ix::COMMIT_SEALED_LEN` (a sealed request's: the pad sealed in the pad and salt's place) | 468 |
 | `request::SEALED_PAD_LEN` | 80 |
 | `ix::RELEASE_LEN` | 65 |
 | `request::MAX_TEMPLATE` | 65535 |

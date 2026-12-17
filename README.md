@@ -36,6 +36,7 @@ The notary:
 
 | Crate | Content |
 |---|---|
+| `pqtlsn-wire` | No dependencies (`no_std`; the receipt and template bytes with feature `alloc`): the statement the seats sign and the signed message, the digests, the record commitment and its Merkle tree, the receipt's and the request template's bytes, the table of sessions. Its Lean specification is `lean/PqTlsn/Spec/Wire.lean` and `Records.lean`, tied to it by known answers (`WireKat.lean`, `tests/lean_kat.rs`) |
 | `pqtlsn-crypto` | ML-KEM-768/1024 (FIPS 203) with additive key-share helpers, ML-DSA-87 (via `fips204`), SHA-2, SHA-3, HKDF, the RFC 8446 key schedule, ChaCha20-Poly1305, AES-GCM, X25519 and Wei25519, Masny-Rindal base OT over ML-KEM-1024's K-PKE, OT extension |
 | `pqtlsn-mpc` | The shared TLS client: key generation, decapsulation and key schedule on shares, request encryption with prover-private bytes, the request-tag check (`reqtag`), the opt-in response check (`respcheck`), deferred release. The evaluation engines behind one trait, `HandshakeEngine` (below), including the Ticket to Hide resumption engine (`resumption`), and a one-party `ClearEngine` behind the same trait; the driver that runs any of them against a server over TCP (`notarize`); the prover and notary in separate processes (`remote`); receipts and their verifier (`receipt`) |
 | `pqtlsn-tls` | What every party checks about a TLS 1.3 handshake it helps complete: the hello binding, the encrypted server flight, WebPKI; records and handshake messages; the HTTP/1.1 request. It holds no key material |
@@ -195,16 +196,18 @@ names.
 
 ## What a receipt says
 
-A receipt (`pqtlsn_mpc::receipt::Receipt`, byte format `pqtlsn-receipt/4`) carries the bytes the seats
-signed, a fixed-width statement (`pqtlsn/statement` v1, `pqtlsn_wire::statement`, in one of three kinds: a
-shared handshake released relayed or deferred, or a partitioned resumption) followed by the values it
+A receipt (`pqtlsn_wire::receipt::Receipt`, byte format `pqtlsn-receipt/6`, verified by
+`pqtlsn_mpc::receipt::ReceiptExt`) carries the bytes the seats signed, a fixed-width statement
+(`pqtlsn/statement` v2, `pqtlsn_wire::statement`, in one of four kinds: a shared handshake released
+relayed, deferred or sealed, or a partitioned resumption) followed by the values it
 digests: the session, the quorum shape, the evaluation core and key-exchange mode, the seat holding the server
 connection (or none), an optional application context fixed before key generation, the server name, a time
 each seat checked against its own clock, the hello and handshake transcript hashes, the server handshake
 traffic secret, the SHA-256 of the server certificate's public key, a digest of the request as the seats saw
 it (public bytes, and where the hidden bytes are and of what class), Keccak Merkle commitments to the request
-and response records (each record's header and tag and its 64-byte chunks), and a Keccak commitment to the
-server application traffic secret. A seat signs only a statement equal to the one it computes itself. The
+and response records (each record's header and tag and its 64-byte chunks), and Keccak commitments to the
+server and the client application traffic secrets, `SATS_0` and `CATS_0`, each computed inside the computation.
+A seat signs only a statement equal to the one it computes itself. The
 receipt also carries that request as the seats saw it, the hidden bytes as zeros: a verifier checks it against
 the signed digest, shows it (`asked: GET /path HTTP/1.1`), and frames the response by its method (a `HEAD`
 response ends with its headers).
@@ -239,7 +242,10 @@ connection, or exactly those records on the word of the one seat that held it (t
 that the response ciphertext was fixed before anyone on the prover's side could hold the server's key. No
 proper prefix of a request in the grammar is a complete HTTP request, so a server that received only a prefix
 answered an incomplete request, if at all. It attests ciphertext: what the response said is known only if the prover discloses the
-released secret, which the commitment then binds. The verifier reports whether the stream ended with the
+released `SATS_0`, which the commitment then binds; what the request said, its hidden bytes included, only if it
+discloses `CATS_0` (`pqtlsn notarize --disclose-request`), released to it with `SATS_0` once the response is
+committed, which `pqtlsn verify` checks against its commitment and under which it opens every request record
+(and, after a client `KeyUpdate`, under the next secret it determines) to the signed templates. The verifier reports whether the stream ended with the
 server's encrypted `close_notify` and whether the response is one whole HTTP message; it does not assume
 either. A receipt does not say the prover ran no other session; the context field and the values fixed
 before the server speaks (the session id, the joint key share in the `ClientHello`) are there so that a layer
@@ -260,12 +266,20 @@ above can require a session to be registered in advance.
     ML-KEM groups under SHA-256 and SHA-384 (`handshake_eval`, `hs384_eval`) and for `X25519MLKEM768` under
     SHA-256 and SHA-384 (`hybrid_eval`, `hybrid384_eval`; the X25519 output enters these as additive shares the
     program sums mod `2^255 - 19`, and the multiplication that makes the shares is Rust); the application stage
-    (`appStage_eval`, `app384_eval`) and its commitment to `SATS` (`satsCommit_eval`); the key update
+    (`appStage_eval`, `app384_eval`) and its commitments to `SATS_0` and `CATS_0` (`satsCommit_eval`,
+    `catsCommit_eval` for the resumption engine, whose stage is composed in Rust); the key update
     (`keyUpdate_eval`, `keyUpdate384_eval`); the transcript comparison (`differ_eval`); the release of
     `SATS_0 xor pad`, whole to one seat (`mask_eval`) and as Shamir shares to several (`release_eval`); the pad
     commitment and the sealed release's commitment to the masked secret (`padCommit_eval`, `maskedCommit_eval`); the request tag's verdict (`PqTlsn.Circuit.RequestTag.reqTag_eval`: the pass bit,
     and the tag gated by it, for two to five parties); the traffic keys of the response check
     (`trafficKeys_eval`); the Ticket to Hide stages (`outer_eval`, `inner_eval`).
+  - The byte layouts of `pqtlsn-wire` as Lean definitions (`PqTlsn.Spec.Wire`, and `lean/PqTlsn/Spec/Records.lean`): the
+    statement, its digests, the signed message, the record commitment, the template; `parse_encode` (every
+    statement with fields of their widths and a session shape the Rust accepts parses back from its encoding),
+    `encode_length`, and `keccak256Sponge_eq` (the Keccak-256 sponge equals the one-block function the circuits are
+    stated with, on messages of at most 134 bytes). That the Rust computes these definitions is checked by known
+    answers both sides compute (`lean/PqTlsn/Spec/WireKat.lean`, `crates/pqtlsn-wire/tests/lean_kat.rs`), not
+    proved.
   - The response check under `TLS_CHACHA20_POLY1305_SHA256` (`PqTlsn.Circuit.RespCheck`): per record,
     `respRecord_eval` (the pass bit is `A = r B` and the Poly1305 tag equal to the received one; the other
     outputs are the seat's combination `Zs`); per segment, `respFold_eval` (one step `Z + μ_i Zs_i mod p` of

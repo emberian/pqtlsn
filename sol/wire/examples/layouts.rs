@@ -25,8 +25,8 @@ use pqtlsn_sol_wire::fees::{self, Floors};
 use pqtlsn_sol_wire::release::{Endorsement, ENDORSEMENT_BYTES, ENDORSEMENT_LEN, ENDORSE_DOMAIN, LOCK_DOMAIN, MASKED_LEN, TOKEN_LEN};
 use pqtlsn_sol_wire::{ix, jorts};
 use pqtlsn_wire::statement::{
-    Core, Kind, NotaryPosition, Release, Resumed, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED, MAX_SEATS, MLDSA_CONTEXT, RESUMED_LEN,
-    SHARED_LEN, TAG, VERSION,
+    Core, Kind, NotaryPosition, Release, Resumed, Shared, Statement, ENGINE_ASYMMETRIC, ENGINE_AUTHENTICATED, HEAD_LEN, MAX_SEATS, MLDSA_CONTEXT,
+    RESUMED_LEN, SHARED_LEN, TAG, VERSION,
 };
 use pqtlsn_wire::{check, digest, records};
 use std::cell::RefCell;
@@ -150,6 +150,7 @@ const ZERO_CORE: Core = Core {
     template: [0; 32],
     req_commit: [0; 32],
     sats_commit: [0; 32],
+    cats_commit: [0; 32],
     seat_keys: [0; 32],
     share_root: [0; 32],
 };
@@ -183,6 +184,7 @@ fn core_fields(wrap: &dyn Fn(Core) -> Statement) -> Vec<(&'static str, &'static 
         ("template", "32", one(&|c| c.template = x)),
         ("req_commit", "32", one(&|c| c.req_commit = x)),
         ("sats_commit", "32", one(&|c| c.sats_commit = x)),
+        ("cats_commit", "32", one(&|c| c.cats_commit = x)),
         ("seat_keys", "32", one(&|c| c.seat_keys = x)),
         ("share_root", "32", one(&|c| c.share_root = x)),
     ]
@@ -190,7 +192,7 @@ fn core_fields(wrap: &dyn Fn(Core) -> Statement) -> Vec<(&'static str, &'static 
 
 fn statement(out: &mut String) {
     let tag = String::from_utf8_lossy(&TAG).into_owned();
-    let known: &[(&str, usize, usize, &str)] = &[("tag", 0, 16, "16"), ("version", 16, 1, "u8 (1)")];
+    let known: &[(&str, usize, usize, &str)] = &[("tag", 0, 16, "16"), ("version", 16, 1, "u8 (2)")];
 
     // Kinds 1, 2 and 4: the kind byte is the release's, the last field its commitment.
     let base = Statement::Shared(ZERO_SHARED).to_bytes().to_vec();
@@ -212,7 +214,7 @@ fn statement(out: &mut String) {
         ("pad_commit", "32 (kind 2; kind 1: `resp_commit`; kind 4: `masked_commit`)", one(&|s| s.release = Release::Deferred { pad_commit: x })),
     ]);
     let intro = format!(
-        "`pqtlsn_wire::statement::Statement`, the notary's statement, tag `{tag}`, version 1. The seats sign these bytes with \
+        "`pqtlsn_wire::statement::Statement`, the notary's statement, tag `{tag}`, version {VERSION}. The seats sign these bytes with \
          ML-DSA-87 under the context `{}`. Kind 1 (relayed release), kind 2 (deferred release) and kind 4 (sealed release: \
          the last field is `Keccak-256(\"pqtlsn/masked\" || masked)`, the seat's masked secret committed in the computation) \
          share this layout; at most {MAX_SEATS} seats, one under deferred and sealed release. The program takes kind 2 for a \
@@ -229,7 +231,7 @@ fn statement(out: &mut String) {
     let mut fields = core_fields(&|core| Statement::Resumed(Resumed { core, ..z }));
     fields.push(("resp_commit", "32", Statement::Resumed(Resumed { resp_commit: x, ..z }).to_bytes().to_vec()));
     let known: Vec<(&str, usize, usize, &str)> =
-        known.iter().copied().chain([("kind", 17, 1, "u8 (3)"), ("position", 286, 1, "u8 (1 off the connection's path)")]).collect();
+        known.iter().copied().chain([("kind", 17, 1, "u8 (3)"), ("position", HEAD_LEN, 1, "u8 (1 off the connection's path)")]).collect();
     derived(
         out,
         "Statement `pqtlsn/statement` kind 3",
@@ -334,7 +336,7 @@ fn endorsement(out: &mut String) {
         "`pqtlsn_sol_wire::release::Endorsement`: what the serving seat signs once per session, before the prover's commitment. \
          These are `Endorsement::to_bytes` (how a serving process hands it to its signer). The Jorts Everyday80 signature (one \
          leaf) is over `Keccak-256(\"{}\" || {order})`, integers little-endian: the request's instance and attempt, the statement \
-         (`statement_digest`, Keccak-256 of its 355 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), \
+         (`statement_digest`, Keccak-256 of its 387 bytes), the records the seat saw (`resp_commit`, the `R` the `Commit` carries), \
          the release lock and the seat's commit-by slot. The lock is `Keccak-256(\"{}\" || token)` of a {TOKEN_LEN}-byte token the \
          seat journals with its masked secret before the signature leaves, and reveals in its `Release`.",
         String::from_utf8_lossy(ENDORSE_DOMAIN),
@@ -775,12 +777,12 @@ fn instructions(out: &mut String) {
     derived(
         out,
         "`COMMIT` data",
-        "`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 355 bytes), the prover's pad and the salt that open its pad \
+        "`ix::commit`: a kind-2 statement (`pqtlsn/statement`, 387 bytes), the prover's pad and the salt that open its pad \
          commitment. The seat's endorsement is in the buffer; `R`, the Keccak-256 of the buffer's records, is the program's \
          own hash of them.",
         &base,
         &[
-            ("statement", "355 (`pqtlsn/statement` kind 2)", enc(&|o| ix::commit(o, &[0xff; SHARED_LEN], &z32, &z32))),
+            ("statement", "387 (`pqtlsn/statement` kind 2)", enc(&|o| ix::commit(o, &[0xff; SHARED_LEN], &z32, &z32))),
             ("pad", "32", enc(&|o| ix::commit(o, &st, &x32, &z32))),
             ("salt", "32", enc(&|o| ix::commit(o, &st, &z32, &x32))),
         ],
@@ -792,12 +794,12 @@ fn instructions(out: &mut String) {
     derived(
         out,
         "`COMMIT` data of a sealed request",
-        "`ix::commit_sealed`: a kind-4 statement (355 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE \
+        "`ix::commit_sealed`: a kind-4 statement (387 bytes), the prover's pad sealed to the request's `RECIPIENT` (HPKE \
          base mode, X25519, HKDF-SHA256, ChaCha20-Poly1305: `enc || ciphertext || tag`, under `release::sealed_pad_info` and \
          the statement digest; the program stores it and never reads it). No pad is posted.",
         &base,
         &[
-            ("statement", "355 (`pqtlsn/statement` kind 4)", enc(&|o| ix::commit_sealed(o, &[0xff; SHARED_LEN], &z80))),
+            ("statement", "387 (`pqtlsn/statement` kind 4)", enc(&|o| ix::commit_sealed(o, &[0xff; SHARED_LEN], &z80))),
             ("sealed_pad", "80", enc(&|o| ix::commit_sealed(o, &st, &[0xff; rq::SEALED_PAD_LEN]))),
         ],
         &[("tag", 0, 1, "u8")],

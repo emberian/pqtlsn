@@ -310,7 +310,7 @@ fn drive(
     stream.write_all(&fin.encode()).map_err(io)?;
     let finished_sent = Instant::now();
 
-    let sats_commitment = engine.application_keys()?;
+    let commitments = engine.application_keys()?;
     let mut request_records = engine.encrypt_request(requests)?;
     // What the server sent while the request was made: its tickets, or its close. A server waits
     // only so long for a first request after its handshake (api.kraken.com: 15 s, then
@@ -371,7 +371,8 @@ fn drive(
         server_name: server_name.to_string(),
         server_key: flight.server_key,
         req_commit: engine.request_commitment(),
-        sats_commitment,
+        sats_commitment: commitments.sats,
+        cats_commitment: commitments.cats,
         seat_keys: engine.seat_keys(),
         request_template: engine.request_template(),
         context: engine.context(),

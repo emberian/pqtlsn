@@ -56,7 +56,7 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
         flight.push(r.encode());
     }
     let outcome = session.server_flight(&flight).unwrap();
-    let sats_commitment = session.application_keys().unwrap();
+    let commitments = session.application_keys().unwrap();
     let resp = session.response(&[]).unwrap();
     let st = Statement {
         group,
@@ -65,7 +65,8 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
         server_name: HOST.into(),
         server_key: outcome.server_key,
         req_commit: session.request_commitment(),
-        sats_commitment,
+        sats_commitment: commitments.sats,
+        cats_commitment: commitments.cats,
         seat_keys: HandshakeEngine::seat_keys(&session),
         request_template: [0; 32],
         context: [0; 32],
@@ -81,7 +82,9 @@ fn sha384_key_schedule_for_the_cnsa_suite() {
     drop(stream);
     let seen = srv.join().unwrap();
     assert_eq!(release.server_application_traffic_secret, seen.sats);
-    assert_eq!(pqtlsn_mpc::quorum::sats_commitment(&seen.sats), sats_commitment);
+    assert_eq!(pqtlsn_mpc::quorum::sats_commitment(&seen.sats), commitments.sats);
+    assert_eq!(release.client_application_traffic_secret, seen.cats);
+    assert_eq!(pqtlsn_mpc::quorum::cats_commitment(&seen.cats), commitments.cats);
     println!("{}", session.report());
 }
 

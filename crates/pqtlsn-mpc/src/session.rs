@@ -19,14 +19,16 @@
 //!                  verified by every party itself: the chain, CertificateVerify over the
 //!                  transcript it hashed, the server Finished (see `crate::notarize` for why the
 //!                  flight need not be committed before CHTS and SHTS open)
-//! application keys CATS_0 -> client write key and IV (kept); SATS_0 xor pad, Shamir (t, N)
-//!                  shares to the seats, who commit to them; `quorum::sats_commitment` of
-//!                  SATS_0 (one Keccak-f) to every party, for the statement
+//! application keys CATS_0 -> client write key and IV (kept); SATS_0 xor pad and CATS_0 xor
+//!                  pad_c, Shamir (t, N) shares to the seats, who commit to them;
+//!                  `quorum::sats_commitment` of SATS_0 and `quorum::cats_commitment` of
+//!                  CATS_0 (one Keccak-f each) to every party, for the statement
 //! request          ChaCha20 keystream xor plaintext, private bytes as the prover's inputs;
 //!                  Poly1305 on additive shares of the powers of r
 //! response         relayed ciphertext; every party commits to the records it holds
 //! release          a seat signs only a statement whose certificate digest and response
-//!                  commitment it computed; quorum of ML-DSA-87 receipts, then the shares
+//!                  commitment it computed; quorum of ML-DSA-87 receipts, then the shares of
+//!                  both secrets
 //! ```
 //!
 //! The decapsulation skips the Fujisaki-Okamoto re-encryption. The bare KEM
@@ -49,8 +51,10 @@ use crate::gadgets::{self, Bits};
 use crate::garble::{Handle, Output, Stage};
 use crate::keyupdate::{self, RequestSplit};
 use crate::net::{Stats, Traffic};
-use crate::party::{all_ok, commitment, local_parties, run_all, AsParty, Fault, Party};
-use crate::quorum::{frame_records, response_commitment, server_key_digest, unframe_records, Release, ReleaseOutcome, Statement};
+use crate::party::{all_ok, local_parties, run_all, AsParty, Fault, Party};
+use crate::quorum::{
+    frame_records, response_commitment, server_key_digest, share_commitment, unframe_records, Release, ReleaseOutcome, SecretCommitments, Statement,
+};
 use pqtlsn_crypto::field::{Fe1305, Fe25519};
 use pqtlsn_crypto::keccak::{sha3_256, sha3_256_parts};
 use pqtlsn_crypto::mldsa;
@@ -189,9 +193,10 @@ pub trait HandshakeEngine {
     /// `CertificateVerify` over the transcript it hashed itself, and the server `Finished`.
     fn server_flight(&mut self, records: &[Vec<u8>]) -> Result<FlightOutcome>;
     /// Derive the application traffic keys from each party's own transcript hash. Returns
-    /// [`crate::quorum::sats_commitment`] of `server_application_traffic_secret_0`, which every
+    /// [`crate::quorum::sats_commitment`] of `server_application_traffic_secret_0` and
+    /// [`crate::quorum::cats_commitment`] of `client_application_traffic_secret_0`, which every
     /// party obtains from the computation; nothing else is revealed.
-    fn application_keys(&mut self) -> Result<[u8; 32]>;
+    fn application_keys(&mut self) -> Result<SecretCommitments>;
     /// Check the session's list of requests and encrypt the first: its records (header,
     /// ciphertext, tag each), in the order they go on the wire. Bytes in each request's private
     /// ranges are known to the prover only. Under a key-update split ([`crate::keyupdate`], a list
@@ -201,11 +206,6 @@ pub trait HandshakeEngine {
     /// [`HandshakeEngine::encrypt_request`]: the prover sends each on its clock while the
     /// responses arrive.
     fn next_request(&mut self) -> Result<Vec<u8>>;
-    /// `CATS_1` after a key-update split, once the response is committed (for disclosure to a
-    /// relying party, who checks it against [`crate::keyupdate::client_update_commitment`]).
-    fn client_update_secret(&self) -> Option<Vec<u8>> {
-        None
-    }
     /// Before the handshake, once the requests are known: let the engine do what of their
     /// encryption needs no key yet ([`SessionParty::garble_request`]: under the asymmetric engine
     /// the first record's stage is garbled, so its tables cross the link while the `ServerHello`

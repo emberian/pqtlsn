@@ -19,9 +19,9 @@ use pqtlsn_mpc::error::{Check, MpcError};
 use pqtlsn_mpc::keyupdate::{self, RequestSplit};
 use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::receipt::RequestBinding;
-use pqtlsn_mpc::session::{Config, Engine, HandshakeEngine, Mode, Session};
+use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
 use pqtlsn_mpc::view::view;
-use pqtlsn_mpc::{ClearEngine, Receipt};
+use pqtlsn_mpc::{ClearEngine, Disclose, Receipt, ReceiptExt};
 use pqtlsn_tls::http::Completeness;
 use std::ops::Range;
 
@@ -62,10 +62,12 @@ fn quorum_split(ask_server: bool) -> Config {
 }
 
 /// What the server saw is exactly the request, across one client key update; the response opens
-/// across the server's; the receipt verifies with the response disclosed; the tail records open
-/// under the `CATS_1` handed over after the commitment, to the template's public tail.
-fn check_exchange(n: &pqtlsn_mpc::Notarized, seen: &common::server::Seen, req: &[u8], cred: &Range<usize>, cats1: &[u8]) {
+/// across the server's; the released `CATS_0` is the server's; the tail records open under the
+/// `CATS_1` it determines, to the template's public tail.
+fn check_exchange(n: &pqtlsn_mpc::Notarized, seen: &common::server::Seen, req: &[u8], cred: &Range<usize>) {
     assert_eq!(seen.request, req, "the server received another request");
+    assert_eq!(n.release.client_application_traffic_secret, seen.cats, "the released client secret is the server's CATS_0");
+    let cats1 = keyupdate::next_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256.hash(), &seen.cats);
     assert_eq!(seen.client_updates, 1);
     assert_eq!(n.response_plaintext, seen.response);
     assert!(n.response_close_notify);
@@ -74,7 +76,7 @@ fn check_exchange(n: &pqtlsn_mpc::Notarized, seen: &common::server::Seen, req: &
     let split = keyupdate::split_point(&pqtlsn_tls::request::redact(req, std::slice::from_ref(cred)), std::slice::from_ref(cred));
     assert_eq!(&req[split - 2..split], b"\r\n");
     assert!(split < 200, "the computation encrypts {split} bytes");
-    let tail = keyupdate::open_tail(CipherSuite::ChaCha20Poly1305Sha256, cats1, &n.request_records[2..]).unwrap();
+    let tail = keyupdate::open_tail(CipherSuite::ChaCha20Poly1305Sha256, &cats1, &n.request_records[2..]).unwrap();
     assert_eq!(tail, req[split..]);
 }
 
@@ -86,8 +88,7 @@ fn the_clear_engine_splits_the_request_at_a_key_update() {
     e.request_split = RequestSplit::KeyUpdate { ask_server: true };
     let (r, seen) = run_shaped(&mut e, pki, ServerFault::None, SHAPE, &[pqtlsn_mpc::notarize::Request::new(&req, std::slice::from_ref(&cred))]);
     let n = r.unwrap();
-    let cats1 = e.client_update_secret().unwrap();
-    check_exchange(&n, &seen, &req, &cred, &cats1);
+    check_exchange(&n, &seen, &req, &cred);
     assert_eq!(pqtlsn_tls::http::completeness(&n.response_plaintext, "POST").unwrap(), Completeness::Complete);
 }
 
@@ -117,8 +118,9 @@ fn a_two_party_split_is_refused() {
 /// headers, the credential among them), and after a client `KeyUpdate` the prover alone seals the
 /// private body under `CATS_1`, which the notary never holds. The server receives exactly the
 /// request across that one update; the tail records open under the prover's `CATS_1` to the body;
-/// the receipt names the split and verifies, and its relying party's view takes it with `CATS_1`
-/// withheld (the tail is the prover's report: its body private, attested only by its length).
+/// the receipt names the split and verifies. With `CATS_0` disclosed the verifier opens the head,
+/// the `KeyUpdate` and the body to exactly the request; with it withheld the relying party's view
+/// lists the body as the prover's report, attested only by its length.
 #[test]
 fn a_prover_held_tail_is_notarized_with_one_notary() {
     let _g = serial();
@@ -136,12 +138,19 @@ fn a_prover_held_tail_is_notarized_with_one_notary() {
         assert_eq!(n.response_plaintext, seen.response);
         // Head, KeyUpdate, one tail record (3 kB < 16 kB), the tail the prover's body.
         assert_eq!(n.request_records.len(), 3, "{engine:?}");
-        let cats1 = s.client_update_secret().expect("the prover holds CATS_1");
+        let cats1 = s.parties[0].client_update().expect("the prover holds CATS_1").to_vec();
         assert_eq!(keyupdate::open_tail(CipherSuite::ChaCha20Poly1305Sha256, &cats1, &n.request_records[2..]).unwrap(), req[body..]);
-        let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
+        assert_eq!(n.release.client_application_traffic_secret, seen.cats, "{engine:?}");
+        assert_eq!(keyupdate::next_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256.hash(), &seen.cats), cats1, "{engine:?}");
+        let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), Disclose::ALL).to_bytes()).unwrap();
         let v = receipt.verify().unwrap();
         assert!(matches!(v.attested, pqtlsn_mpc::receipt::Attested::Shared { request_split, .. } if request_split == split), "{engine:?}");
-        assert!(!view(&receipt, None).unwrap().tail_opened, "{engine:?}");
+        assert_eq!(v.request_plaintext, Some(vec![req.clone()]), "{engine:?}: the disclosed CATS_0 opens head and body");
+        let rp = view(&receipt).unwrap();
+        assert!(rp.request_opened, "{engine:?}");
+        assert!(rp.unchecked.iter().any(|u| u.starts_with("that the server received the body records")), "{engine:?}");
+        let withheld = view(&Receipt::new(&n, s.seat_keys(), Disclose::RESPONSE)).unwrap();
+        assert!(!withheld.request_opened && withheld.verified.request_plaintext.is_none(), "{engine:?}");
     }
 }
 
@@ -187,7 +196,7 @@ fn a_remote_notary_holding_the_connection_notarizes_the_request() {
         let n = r.unwrap();
         assert_eq!(seen.request, req);
         assert_eq!(n.response_plaintext, seen.response);
-        let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+        let v = Receipt::new(&n, s.seat_keys(), Disclose::ALL).verify().unwrap();
         assert_eq!(v.request_binding(), RequestBinding::Seat(1));
         println!("{engine:?}, remote notary holding the connection:\n{}", s.report());
         drop(s);
@@ -296,7 +305,8 @@ fn measure_request_modes() {
 /// The seat holding the server connection ([`pqtlsn_mpc::relay`]) named: a quorum may then split
 /// the request, trusting that seat for it. It checks the hellos, flight, response and the request
 /// records against its log; without a log it refuses. The receipt goes through its byte format and
-/// verifies with the response disclosed, and a relying party opens the tail under `CATS_1`.
+/// verifies with both secrets disclosed, and a relying party opens the whole request under
+/// `CATS_0`, the tail under the `CATS_1` it determines.
 #[test]
 fn a_relayed_quorum_splits_the_request() {
     let _g = serial();
@@ -328,43 +338,45 @@ fn a_relayed_quorum_splits_the_request() {
         let _ = relay.join();
         if with_log {
             let n = r.unwrap();
-            let cats1 = s.client_update_secret().expect("handed over after the response commitment");
-            check_exchange(&n, &seen, &req, &cred, &cats1);
-            // Every seat's CATS_1 is the prover's.
-            for seat in 1..=2 {
-                assert_eq!(s.parties[seat].client_update_commitment(), keyupdate::client_update_commitment(&cats1));
+            check_exchange(&n, &seen, &req, &cred);
+            // Every seat's CATS_1 is the one the prover was handed and the released CATS_0 determines.
+            let cats1 = keyupdate::next_traffic_secret(CipherSuite::ChaCha20Poly1305Sha256.hash(), &seen.cats);
+            for party in 0..=2 {
+                assert_eq!(s.parties[party].client_update(), Some(&cats1[..]), "party {party}");
             }
-            let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap();
+            let receipt = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), Disclose::ALL).to_bytes()).unwrap();
             let v = receipt.verify().unwrap();
             assert_eq!(v.request_binding(), RequestBinding::Seat(2));
             assert_eq!(v.close_notify, Some(true));
             assert_eq!(v.http, Some(vec![Completeness::Complete]));
-            // The relying party: the request as attested, the credential hidden, the tail opened.
-            let rp = view(&receipt, Some(&cats1)).unwrap();
+            // The relying party: the request as attested, its records opened under the disclosed
+            // CATS_0 to exactly the request, the credential included.
+            let rp = view(&receipt).unwrap();
+            assert_eq!(rp.verified.request_plaintext, Some(vec![req.clone()]));
             let r = &rp.verified.requests[0];
-            assert_eq!((r.method.as_str(), r.target.as_str(), rp.tail_opened), ("POST", "/v1/messages", true));
+            assert_eq!((r.method.as_str(), r.target.as_str(), rp.request_opened), ("POST", "/v1/messages", true));
             assert_eq!(r.hidden, vec![(cred.clone(), pqtlsn_tls::request::ByteClass::Printable)]);
             assert!(r.render().starts_with("POST /v1/messages HTTP/1.1\r\nx-api-key: [hidden: 108 bytes, Printable]\r\nHost: notary.test"));
             assert!(!r.render().contains("QQQQ"));
             // What stays unchecked: the seat holding the connection's word (it also held `CATS_1`,
-            // so the tail rests on it), and the credential's value. In that order, and nothing else.
+            // so the tail rests on it). Nothing else: the credential's value is disclosed.
             assert_eq!(
                 rp.unchecked,
-                [
-                    "that the server received exactly the request records, beyond the word of the one seat that held the connection to the server",
-                    "the hidden bytes' values (only their positions, lengths and classes are attested)",
-                ]
+                ["that the server received exactly the request records, beyond the word of the one seat that held the connection to the server"]
             );
-            // Another CATS_1, or another template carried: refused. No CATS_1: listed as unchecked.
-            let mut wrong = cats1.clone();
-            wrong[0] ^= 1;
-            assert!(view(&receipt, Some(&wrong)).is_err());
+            // Another CATS_0 than the signed one, or another template carried: refused. No CATS_0:
+            // the hidden bytes and the records' contents listed as unchecked.
+            let mut wrong = receipt.clone();
+            wrong.disclosed_cats.as_mut().unwrap()[0] ^= 1;
+            assert!(view(&wrong).is_err());
             let mut other = receipt.clone();
             let at = other.request_template.len() - 20;
             other.request_template[at] ^= 1;
-            assert!(view(&other, None).is_err());
-            let bare = view(&receipt, None).unwrap();
-            assert!(!bare.tail_opened && bare.unchecked.iter().any(|u| u.starts_with("the records after the KeyUpdate")));
+            assert!(view(&other).is_err());
+            let bare = view(&Receipt::new(&n, s.seat_keys(), Disclose::RESPONSE)).unwrap();
+            assert!(!bare.request_opened);
+            assert!(bare.unchecked.iter().any(|u| u.starts_with("the hidden bytes' values")));
+            assert!(bare.unchecked.iter().any(|u| u.starts_with("that the request records open to the templates")));
             println!("relayed 2-of-2 quorum, key-update split:\n{}", s.report());
         } else {
             assert!(r.is_err());
@@ -437,7 +449,7 @@ fn a_prover_holding_the_connection_can_send_only_a_prefix() {
     assert_eq!(n.request_records.len(), 1);
     assert!(seen.request.is_empty(), "the server got {} bytes", seen.request.len());
     assert!(seen.response.is_empty() && n.response_records.is_empty());
-    let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+    let v = Receipt::new(&n, s.seat_keys(), Disclose::ALL).verify().unwrap();
     assert_eq!(v.request_binding(), RequestBinding::Prover);
     assert_eq!(v.close_notify, Some(false));
     assert_ne!(v.http, Some(vec![Completeness::Complete]));
@@ -494,7 +506,7 @@ fn the_wire_seat_of_a_quorum_can_replace_the_tail() {
     assert_eq!(seen.request.len(), req.len());
     assert_ne!(seen.request, req);
     assert!(!seen.response.is_empty());
-    let v = Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+    let v = Receipt::new(&n, s.seat_keys(), Disclose::ALL).verify().unwrap();
     assert_eq!(v.signers.len(), 2);
     assert_eq!(v.request_binding(), RequestBinding::Seat(2));
 }

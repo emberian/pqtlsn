@@ -650,6 +650,7 @@ impl World {
                 template: self.data(req).get(rq::TEMPLATE..rq::TEMPLATE + 32).map_or(template(), |t| t.try_into().unwrap()),
                 req_commit: [0x22; 32],
                 sats_commit: digest::sats_commitment(&Keccak256, &sats),
+                cats_commit: digest::cats_commitment(&Keccak256, &Keccak256.hashv(&[b"cats", &sats])),
                 seat_keys: [0x44; 32],
                 share_root: [0x33; 32],
             },

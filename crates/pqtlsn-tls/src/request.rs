@@ -318,53 +318,29 @@ fn check_one(template: &[u8], private: &[Range<usize>], host: &str, last: bool) 
 }
 
 /// Domain of [`template_digest`].
-pub const TEMPLATE_DOMAIN: &[u8] = b"pqtlsn/request-template";
+pub use pqtlsn_wire::digest::TEMPLATE_DOMAIN;
 
-/// The one encoding of a template, as seats receive it and receipts carry it:
+/// The one encoding of a template, as seats receive it and receipts carry it
+/// ([`pqtlsn_wire::template`]):
 /// `u32 len || plaintext with private bytes zeroed || u32 count || count x (u32 start, u32 end)`.
 #[must_use]
 pub fn encode_template(redacted: &[u8], private: &[Range<usize>]) -> Vec<u8> {
-    let mut v = (redacted.len() as u32).to_be_bytes().to_vec();
-    v.extend_from_slice(redacted);
-    v.extend_from_slice(&(private.len() as u32).to_be_bytes());
-    for r in private {
-        v.extend_from_slice(&(r.start as u32).to_be_bytes());
-        v.extend_from_slice(&(r.end as u32).to_be_bytes());
-    }
-    v
+    pqtlsn_wire::template::encode(redacted, private)
+}
+
+fn malformed(e: pqtlsn_wire::template::TemplateError) -> crate::Error {
+    use pqtlsn_wire::template::TemplateError;
+    crate::Error::Http(match e {
+        TemplateError::Count => format!("a session sends 1 to {MAX_REQUESTS} requests"),
+        TemplateError::Length | TemplateError::Range => "malformed request template".into(),
+    })
 }
 
 /// The inverse of [`encode_template`]; refuses anything but an exact encoding whose private bytes
 /// are zero.
 pub fn decode_template(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>)> {
-    let (text, ranges, used) = decode_prefix(b)?;
-    if used != b.len() {
-        return http("malformed request template");
-    }
-    Ok((text, ranges))
-}
-
-/// One [`encode_template`] encoding at the start of `b`, and its length.
-fn decode_prefix(b: &[u8]) -> Result<(Vec<u8>, Vec<Range<usize>>, usize)> {
-    let bad = || crate::Error::Http("malformed request template".into());
-    let u32_at = |i: usize| -> Result<usize> { Ok(u32::from_be_bytes(b.get(i..i + 4).ok_or_else(bad)?.try_into().unwrap()) as usize) };
-    let len = u32_at(0)?;
-    let text = b.get(4..4usize.checked_add(len).ok_or_else(bad)?).ok_or_else(bad)?.to_vec();
-    let count = u32_at(4 + len)?;
-    if count > text.len() {
-        return Err(bad());
-    }
-    let mut at = 8 + len;
-    let mut ranges = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (s, e) = (u32_at(at)?, u32_at(at + 4)?);
-        if s > e || e > text.len() || text[s..e].iter().any(|x| *x != 0) {
-            return Err(bad());
-        }
-        ranges.push(s..e);
-        at += 8;
-    }
-    Ok((text, ranges, at))
+    let t = pqtlsn_wire::template::decode(b).map_err(malformed)?;
+    Ok((t.text, t.private))
 }
 
 /// The encoding of a session's list: each request's [`encode_template`], concatenated (each is
@@ -376,20 +352,7 @@ pub fn encode_templates(list: &[Request]) -> Vec<u8> {
 
 /// The inverse of [`encode_templates`]: 1 to [`MAX_REQUESTS`] exact encodings and nothing after.
 pub fn decode_templates(b: &[u8]) -> Result<Vec<Request>> {
-    let mut list = Vec::new();
-    let mut at = 0;
-    while at < b.len() {
-        if list.len() == MAX_REQUESTS {
-            return http(format!("more than {MAX_REQUESTS} requests"));
-        }
-        let (text, private, used) = decode_prefix(&b[at..])?;
-        list.push(Request { text, private });
-        at += used;
-    }
-    if list.is_empty() {
-        return http("no request");
-    }
-    Ok(list)
+    Ok(pqtlsn_wire::template::decode_list(b).map_err(malformed)?.into_iter().map(|t| Request { text: t.text, private: t.private }).collect())
 }
 
 /// `Keccak-256(domain || encoded)` (the legacy `0x01` padding) of an [`encode_template`] encoding:
@@ -428,13 +391,7 @@ pub fn check_templates(encoded: &[u8], host: &str) -> Result<(Vec<Request>, Vec<
 /// The template a seat holds: `plaintext` with every private byte zeroed.
 #[must_use]
 pub fn redact(plaintext: &[u8], private: &[Range<usize>]) -> Vec<u8> {
-    let mut v = plaintext.to_vec();
-    for r in private {
-        if r.start <= r.end && r.end <= v.len() {
-            v[r.clone()].fill(0);
-        }
-    }
-    v
+    pqtlsn_wire::template::redact(plaintext, private)
 }
 
 #[cfg(test)]

@@ -8,7 +8,9 @@
 
 use crate::error::{MpcError, Result};
 use crate::keyupdate::{self, RequestSplit};
-use crate::quorum::{request_commitment, response_commitment, sats_commitment, server_key_digest, unix_now, Release, Statement};
+use crate::quorum::{
+    cats_commitment, request_commitment, response_commitment, sats_commitment, server_key_digest, unix_now, Release, SecretCommitments, Statement,
+};
 use crate::session::{FlightOutcome, HandshakeEngine, HandshakeSecrets};
 use pqtlsn_wire::statement::STATEMENT_TIME_SKEW;
 
@@ -41,10 +43,8 @@ pub struct ClearEngine {
     generated: bool,
     master: Option<Vec<u8>>,
     client_keys: Option<RecordKeys>,
-    /// `CATS_0`, for a key-update split.
+    /// `CATS_0`, for a key-update split and the release.
     cats: Option<Vec<u8>>,
-    /// `CATS_1` after a key-update split.
-    client_update: Option<Vec<u8>>,
     sats: Option<Vec<u8>>,
     seq: u64,
     /// The request records sent, in order.
@@ -81,7 +81,6 @@ impl ClearEngine {
             master: None,
             client_keys: None,
             cats: None,
-            client_update: None,
             sats: None,
             seq: 0,
             request_records: Vec::new(),
@@ -111,7 +110,7 @@ impl Drop for ClearEngine {
         if let Some(m) = self.master.as_mut() {
             m.zeroize();
         }
-        for s in [self.sats.as_mut(), self.cats.as_mut(), self.client_update.as_mut()].into_iter().flatten() {
+        for s in [self.sats.as_mut(), self.cats.as_mut()].into_iter().flatten() {
             s.zeroize();
         }
     }
@@ -232,15 +231,15 @@ impl HandshakeEngine for ClearEngine {
         })
     }
 
-    fn application_keys(&mut self) -> Result<[u8; 32]> {
+    fn application_keys(&mut self) -> Result<SecretCommitments> {
         let alg = self.suite.hash();
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let mut ms = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
         let (mut cats, sats) = tls13::application_traffic_secrets(alg, &ms, &handshake_hash);
         ms.zeroize();
         self.client_keys = Some(RecordKeys::new(self.suite, &cats));
+        let c = SecretCommitments { sats: sats_commitment(&sats), cats: cats_commitment(&cats) };
         self.cats = Some(core::mem::take(&mut cats));
-        let c = sats_commitment(&sats);
         self.sats = Some(sats);
         Ok(c)
     }
@@ -285,7 +284,6 @@ impl HandshakeEngine for ClearEngine {
             let cats = self.cats.as_ref().ok_or(MpcError::Protocol("application keys first"))?;
             let cats1 = keyupdate::next_traffic_secret(self.suite.hash(), cats);
             records.extend(keyupdate::seal_tail(self.suite, &cats1, &plaintext[split..])?);
-            self.client_update = Some(cats1);
         }
         self.request_records.extend(records.iter().cloned());
         Ok(records)
@@ -299,10 +297,6 @@ impl HandshakeEngine for ClearEngine {
         self.seq += 1;
         self.request_records.push(record.clone());
         Ok(record)
-    }
-
-    fn client_update_secret(&self) -> Option<Vec<u8>> {
-        self.client_update.clone()
     }
 
     fn request_commitment(&self) -> [u8; 32] {
@@ -338,6 +332,7 @@ impl HandshakeEngine for ClearEngine {
             server_key: self.cert_digest.unwrap_or_default(),
             req_commit: self.request_commitment(),
             sats_commitment: self.sats.as_deref().map(sats_commitment).unwrap_or_default(),
+            cats_commitment: self.cats.as_deref().map(cats_commitment).unwrap_or_default(),
             seat_keys: crate::quorum::seat_keys_digest(&[]),
             request_template: self.request_template,
             context: self.context,
@@ -347,8 +342,10 @@ impl HandshakeEngine for ClearEngine {
             return Err(MpcError::Refused("the statement does not match this session"));
         }
         let sats = self.sats.take().ok_or(MpcError::Protocol("the server traffic secret was already released"))?;
+        let cats = self.cats.take().ok_or(MpcError::Protocol("the client traffic secret was already released"))?;
         Ok(Release {
             server_application_traffic_secret: sats,
+            client_application_traffic_secret: cats,
             signatures: Vec::new(),
             signed_message: Vec::new(),
             rejected_seats: Vec::new(),

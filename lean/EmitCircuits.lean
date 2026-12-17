@@ -79,6 +79,7 @@ def programs : List (String × Prog × String) :=
   [("app_stage_sha256", PqTlsn.Circuit.AppStage.appStageProg 32, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("app_stage_sha256_k16", PqTlsn.Circuit.AppStage.appStageProg 16, "PqTlsn.Circuit.AppStage.appStage_eval"),
    ("sats_commit_keccak256", PqTlsn.Circuit.AppStage.satsCommitProg, "PqTlsn.Circuit.AppStage.satsCommit_eval"),
+   ("cats_commit_keccak256", PqTlsn.Circuit.AppStage.catsCommitProg, "PqTlsn.Circuit.AppStage.catsCommit_eval"),
    ("release_shares_h32", PqTlsn.Circuit.Release.releaseProg 32, "PqTlsn.Circuit.Release.release_eval"),
    ("release_shares_h48", PqTlsn.Circuit.Release.releaseProg 48, "PqTlsn.Circuit.Release.release_eval"),
    ("release_masked_h32", PqTlsn.Circuit.Release.maskProg 32, "PqTlsn.Circuit.Release.mask_eval"),

@@ -17,7 +17,7 @@ Everything below runs against a local validator; the same programs are on devnet
 | `sol/consumer` | as a template to copy | an example consumer program: pins a server, a template, a query and a seat, asks by CPI, reads the answer with no CPI. |
 | `sol/client` (`pqtlsn-sol`) | as a tool and a reference client | every instruction, with the PDAs, as `Ix` builders; the one CLI of sol-pqtlsn: `ask` (a requester's whole run in one command), `request` (its single steps), `seat` (create, run, attest), `prover run` (a pool prover) and `prover bridge` (the page drives it), and the applications' groups; operators read [`RUNNING_A_PROVER.md`](RUNNING_A_PROVER.md) and [`RUNNING_A_SEAT.md`](RUNNING_A_SEAT.md). |
 | `pqtlsn` (the `pqtlsn-cli` crate) | as a tool | the notary alone: `notarize`, `verify`, `probe`, `template`, `notary serve\|signer\|key`, `relay`. It knows nothing of Solana. |
-| receipts (`pqtlsn-receipt/4`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
+| receipts (`pqtlsn-receipt/6`, bytes in `pqtlsn_wire::receipt`) | yes, through `pqtlsn verify` or `pqtlsn_mpc::receipt` | the format names its version; a verifier refuses one it does not know. |
 
 ### How you will know a layout changed
 

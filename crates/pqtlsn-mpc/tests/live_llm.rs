@@ -13,7 +13,7 @@ use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::keyupdate::RequestSplit;
 use pqtlsn_mpc::notarize::{notarize, Notarized, Timing};
 use pqtlsn_mpc::session::{Config, Engine, HandshakeEngine, Mode, Session};
-use pqtlsn_mpc::{ClearEngine, Receipt};
+use pqtlsn_mpc::{ClearEngine, Disclose, Receipt, ReceiptExt};
 use pqtlsn_tls::flight::FlightPolicy;
 use std::ops::Range;
 use std::time::Instant;
@@ -152,7 +152,7 @@ fn mpc(engine: Engine) {
         cfg.max_request_len = request(api, 10_000).0.len();
         let mut s = Session::new(cfg, policy(api.host)).unwrap();
         let n = run(&mut s, api, direct(api), 1);
-        let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
+        let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), Disclose::ALL).to_bytes()).unwrap().verify().unwrap();
         println!("  receipt verifies: engine {:?}, http {:?}, close_notify {:?}\n{}", v.engine(), v.http, v.close_notify, s.report());
     }
 }
@@ -185,7 +185,7 @@ fn live_llm_apis_relayed_quorum_key_update_split() {
         s.parties[2].wire_log = Some(log);
         let n = run(&mut s, api, std::net::TcpStream::connect(addr).unwrap(), 3);
         let _ = relay.join();
-        let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), true).to_bytes()).unwrap().verify().unwrap();
+        let v = Receipt::from_bytes(&Receipt::new(&n, s.seat_keys(), Disclose::ALL).to_bytes()).unwrap().verify().unwrap();
         println!("  receipt verifies: binding {:?}, http {:?}, close_notify {:?}\n{}", v.request_binding(), v.http, v.close_notify, s.report());
     }
 }

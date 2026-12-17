@@ -11,7 +11,7 @@ use pqtlsn_test_support as common;
 use common::server::{serve, ServerFault};
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::notarize::{notarize, Timing};
-use pqtlsn_mpc::receipt::Receipt;
+use pqtlsn_mpc::receipt::{Disclose, Receipt, ReceiptExt};
 use pqtlsn_mpc::session::{Config, Engine, Mode, Session};
 
 fn main() {
@@ -41,8 +41,8 @@ fn main() {
     assert_eq!(seen.request, request, "the server read the request the prover meant");
 
     // The receipt, through its byte format, verified as a third party would.
-    let bytes = Receipt::new(&n, session.seat_keys(), true).to_bytes();
-    let v = Receipt::from_bytes(&bytes).and_then(|r| r.verify()).expect("the receipt verifies");
+    let bytes = Receipt::new(&n, session.seat_keys(), Disclose::ALL).to_bytes();
+    let v = Receipt::from_bytes(&bytes).map_err(pqtlsn_mpc::MpcError::from).and_then(|r| r.verify()).expect("the receipt verifies");
     println!("{}", session.report());
     println!(
         "receipt: {} bytes, engine {:?} (peek resistant: {}), {} of {} seats signed, server {}, close_notify {:?}, HTTP {:?}",

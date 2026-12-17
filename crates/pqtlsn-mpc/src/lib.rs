@@ -9,8 +9,9 @@
 //!   asymmetric garble-then-prove engine that is not peek resistant).
 //! * [`notarize()`]: drive any [`HandshakeEngine`] through one connection to a real server.
 //!   [`ClearEngine`] is one ordinary client behind the same trait (probing, reference).
-//! * [`Receipt`]: what the seats signed and what a third party checks ([`Receipt::verify`]), with
-//!   its byte format; [`receipt`] states exactly what a receipt attests and what it does not.
+//! * [`Receipt`]: what the seats signed and what a third party checks ([`ReceiptExt::verify`]); its
+//!   byte format is `pqtlsn_wire::receipt`'s; [`receipt`] states exactly what a receipt attests and
+//!   what it does not.
 //!
 //! The other modules are the protocol's layers (authenticated bits, triples, garbling, the
 //! asymmetric engine, the release rule), public so they can be tested and measured on their own.
@@ -29,7 +30,7 @@
 //! let mut session = Session::new(cfg, policy)?; // links, base OTs, preprocessing
 //! let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port))?;
 //! let n = notarize(&mut session, &mut tcp, "notary.test", &[Request::new(request, &[token_range])], Timing::default())?;
-//! let bytes = Receipt::new(&n, session.seat_keys(), true).to_bytes();
+//! let bytes = Receipt::new(&n, session.seat_keys(), Disclose::ALL).to_bytes();
 //! let verified = Receipt::from_bytes(&bytes)?.verify()?;
 //! assert_eq!(verified.close_notify, Some(true));
 //! ```
@@ -39,7 +40,7 @@ pub use clear::ClearEngine;
 pub use error::{MpcError, Result};
 pub use notarize::{notarize, notarize_resumed, Notarized, Timing};
 pub use quorum::Statement;
-pub use receipt::{Receipt, Verified};
+pub use receipt::{Disclose, Receipt, ReceiptExt, Verified};
 pub use session::{Config, Engine, HandshakeEngine, Mode, Session};
 
 pub mod abit;

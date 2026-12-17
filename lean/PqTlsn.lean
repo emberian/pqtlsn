@@ -31,3 +31,7 @@ import PqTlsn.Circuit.Gf128
 import PqTlsn.Spec.Sha3
 import PqTlsn.Spec.MlKem
 import PqTlsn.ConciseGarbledRam
+import PqTlsn.Spec.KeccakSponge
+import PqTlsn.Spec.Wire
+import PqTlsn.Spec.Records
+import PqTlsn.Spec.WireKat

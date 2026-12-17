@@ -6,7 +6,7 @@
 use crate::chain::{session_context, ChainView};
 use pqtlsn_mpc::error::{MpcError, Result};
 use pqtlsn_mpc::quorum::{statement_digest, SignedMessage};
-use pqtlsn_mpc::receipt::{Receipt, Verified};
+use pqtlsn_mpc::receipt::{Receipt, ReceiptExt, Verified};
 use pqtlsn_sol_wire::account::request as rq;
 use pqtlsn_wire::statement::Kind;
 use pqtlsn_wire::table::Check;

@@ -193,6 +193,7 @@ fn main() {
         template: tdigest,
         req_commit: [6; 32],
         sats_commit: digest::sats_commitment(&H, &sats),
+        cats_commit: digest::cats_commitment(&H, &[0x55; 32]),
         seat_keys: [9; 32],
         share_root: [7; 32],
     };

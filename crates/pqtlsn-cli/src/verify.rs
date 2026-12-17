@@ -7,7 +7,7 @@
 //! `verdict`); the disclosed response's body is [`body`].
 
 use pqtlsn_mpc::error::MpcError;
-use pqtlsn_mpc::receipt::{Receipt, Verified};
+use pqtlsn_mpc::receipt::{Receipt, ReceiptExt, Verified};
 use pqtlsn_mpc::session::Engine;
 use std::path::{Path, PathBuf};
 
@@ -196,7 +196,7 @@ mod tests {
             engine: pqtlsn_mpc::session::Engine::Asymmetric,
             group: GroupChoice::Pure,
             suite: SuiteChoice::Chacha20,
-            disclose: true,
+            disclose: pqtlsn_mpc::Disclose::ALL,
             roots: vec![root.clone()],
             ..Options::default()
         };

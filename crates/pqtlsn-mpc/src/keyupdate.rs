@@ -90,11 +90,31 @@
 //! # What the seats and a relying party learn
 //!
 //! The seats see what they saw before: the template (public bytes, holes, classes). They now also
-//! hold `CATS_1`, which opens nothing they have not seen, and lets them write the tail (above). The seats hand `CATS_1` to the prover
-//! once the response is committed (then it can no longer change what the server answered); a
-//! relying party given it can open the records after the split and compare them with the template.
-//! [`client_update_commitment`] binds it, so no key-commitment property of the AEAD is needed for
-//! that comparison.
+//! hold `CATS_1`, which opens nothing they have not seen, and lets them write the tail (above). The
+//! seats hand `CATS_1` to the prover once the response is committed (then it can no longer change
+//! what the server answered), and the prover checks the tail records open under it to the agreed
+//! tail before it proposes a statement.
+//!
+//! # What binds the records after the split
+//!
+//! The statement's `cats_commit` is `Keccak-256("pqtlsn/cats" ‖ CATS_0)`
+//! ([`crate::quorum::cats_commitment`]), computed in the application stage; `CATS_1` is
+//! [`next_traffic_secret`] of `CATS_0`, so that one commitment binds the records on both sides of
+//! the split, and no key-commitment property of the AEAD is needed to open either. The prover
+//! receives `CATS_0` with `SATS_0` after the response is committed, checks that it determines the
+//! `CATS_1` the tail was sealed under, and may disclose it in its receipt
+//! (`crate::receipt`), where a verifier opens every request record: the head under `CATS_0`, the
+//! `KeyUpdate`, and the tail under `CATS_1`.
+//!
+//! What the server received of the tail is a different question. Under [`RequestSplit::KeyUpdate`]
+//! the seats sealed it and the seat holding the connection checked that exactly the agreed records
+//! went up ([`crate::relay`]). Under [`RequestSplit::ProverTail`] the prover alone holds `CATS_1`
+//! until the release: the request commitment covers the tail records the prover reported, and
+//! `cats_commit` makes them records of this session's key that open to a body of the attested
+//! length; when a seat holds the connection its log check covers them too, so they are what the
+//! server received, on that seat's word. When the prover holds the connection, nothing attests that
+//! the server received the reported tail rather than other records the prover sealed under the same
+//! key: the receipt attests the head, the length of the body, and the prover's report of it.
 //!
 //! # The response side
 //!
@@ -109,7 +129,7 @@ use crate::circuit::Builder;
 use crate::garble::{Handle, Output, Stage};
 use crate::session::Config;
 use pqtlsn_crypto::kdf::HashAlg;
-use pqtlsn_crypto::keccak::{sha3_256_parts, sha3_512_parts};
+use pqtlsn_crypto::keccak::sha3_256_parts;
 use pqtlsn_crypto::tls13::CipherSuite;
 use pqtlsn_tls::record::RecordKeys;
 use pqtlsn_tls::request::ByteClass;
@@ -238,16 +258,6 @@ pub fn next_traffic_secret(alg: HashAlg, secret: &[u8]) -> Vec<u8> {
     pqtlsn_crypto::kdf::hkdf_expand_label(alg, secret, "traffic upd", b"", alg.out_len())
 }
 
-/// Domain of [`client_update_commitment`].
-pub const CLIENT_UPDATE_DOMAIN: &[u8] = b"pqtlsn/cats1";
-
-/// `SHA3-512("pqtlsn/cats1" || CATS_1)[0..32]`: binds the generation-one client secret, as
-/// [`crate::quorum::sats_commitment`] binds `SATS_0`. All zero means no key update.
-#[must_use]
-pub fn client_update_commitment(cats1: &[u8]) -> [u8; 32] {
-    sha3_512_parts(&[CLIENT_UPDATE_DOMAIN, cats1])[..32].try_into().expect("32 bytes")
-}
-
 /// The records of `tail` under `secret` (generation one), numbered from 0, each at most
 /// [`MAX_RECORD_CONTENT`] bytes of content. Deterministic: every seat computes the same bytes.
 pub fn seal_tail(suite: CipherSuite, secret: &[u8], tail: &[u8]) -> crate::Result<Vec<Vec<u8>>> {
@@ -372,6 +382,5 @@ mod tests {
         // Reordered records do not open (record numbers are in the nonces).
         let swapped = vec![recs[1].clone(), recs[0].clone(), recs[2].clone()];
         assert!(open_tail(suite, &s1, &swapped).is_none());
-        assert_ne!(client_update_commitment(&s1), client_update_commitment(&[7; 32]));
     }
 }

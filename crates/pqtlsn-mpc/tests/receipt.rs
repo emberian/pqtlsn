@@ -14,7 +14,7 @@ use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::notarize::Notarized;
 use pqtlsn_mpc::quorum::{sats_commitment, signed_message, Part, SeatSignature};
-use pqtlsn_mpc::receipt::{Attested, Check, Hellos, Receipt};
+use pqtlsn_mpc::receipt::{Attested, Check, Disclose, Hellos, Receipt, ReceiptExt};
 use pqtlsn_mpc::session::Engine;
 use pqtlsn_tls::http::Completeness;
 use pqtlsn_wire::statement::{Kind, NotaryPosition, Release, MLDSA_CONTEXT};
@@ -35,7 +35,20 @@ fn receipt(n: &Notarized, engine: Engine, disclose: bool) -> (Receipt, Vec<mldsa
 }
 
 /// A `t`-of-`seats` receipt for `n`, signed by `signers`.
-fn receipt_of(n: &Notarized, engine: Engine, disclose: bool, (seats, t): (usize, usize), signers: &[usize]) -> (Receipt, Vec<mldsa::SigningKey>) {
+fn receipt_of(n: &Notarized, engine: Engine, disclose: bool, shape: (usize, usize), signers: &[usize]) -> (Receipt, Vec<mldsa::SigningKey>) {
+    let disclose = if disclose { Disclose::RESPONSE } else { Disclose::NONE };
+    receipt_split(n, engine, disclose, pqtlsn_mpc::keyupdate::RequestSplit::Joint, shape, signers)
+}
+
+/// [`receipt_of`] with the request split the seats sign and the secrets disclosed.
+fn receipt_split(
+    n: &Notarized,
+    engine: Engine,
+    disclose: Disclose,
+    split: pqtlsn_mpc::keyupdate::RequestSplit,
+    (seats, t): (usize, usize),
+    signers: &[usize],
+) -> (Receipt, Vec<mldsa::SigningKey>) {
     let mut prg = Prg::from_os();
     let keys: Vec<mldsa::SigningKey> = (0..seats).map(|_| mldsa::SigningKey::generate(&mut prg)).collect();
     // The session's own id, to which the record commitments are bound: the clear engine that
@@ -45,16 +58,7 @@ fn receipt_of(n: &Notarized, engine: Engine, disclose: bool, (seats, t): (usize,
     let mut statement = n.statement.clone();
     statement.seat_keys = pqtlsn_mpc::quorum::seat_keys_digest(&keys.iter().map(mldsa::SigningKey::public_key).collect::<Vec<_>>());
     let commitments: Vec<[u8; 32]> = (1..=seats as u8).map(|i| [i; 32]).collect();
-    let msg = signed_message(
-        &sid,
-        seats,
-        t,
-        engine,
-        pqtlsn_mpc::relay::RequestBinding::Prover,
-        pqtlsn_mpc::keyupdate::RequestSplit::Joint,
-        &commitments,
-        &statement,
-    );
+    let msg = signed_message(&sid, seats, t, engine, pqtlsn_mpc::relay::RequestBinding::Prover, split, &commitments, &statement);
     let mut n = n.clone();
     n.release.signed_message = msg.clone();
     let signed = pqtlsn_mpc::quorum::signed_part(&msg).unwrap();
@@ -145,7 +149,7 @@ fn a_receipt_round_trips_and_verifies() {
     let n = session(ServerFault::None);
     let (r, _) = receipt(&n, Engine::Authenticated, true);
     let bytes = r.to_bytes();
-    assert_eq!(&bytes[..16], b"pqtlsn-receipt/5");
+    assert_eq!(&bytes[..16], b"pqtlsn-receipt/6");
     assert_eq!(Receipt::from_bytes(&bytes).unwrap(), r);
     assert!(Receipt::from_bytes(&bytes[..bytes.len() - 1]).is_err());
     assert!(Receipt::from_bytes(&[bytes.clone(), vec![0]].concat()).is_err());
@@ -337,4 +341,88 @@ fn a_resumed_receipt_has_no_hellos_and_attests_the_notarys_position() {
     let mut cut = shared.clone();
     cut.hellos = None;
     assert!(Receipt::from_bytes(&cut.to_bytes()).is_err());
+}
+
+/// A request with a credential header the seats see only as a printable hole.
+const CREDENTIAL_REQUEST: &[u8] = b"GET /v1/models HTTP/1.1\r\nx-api-key: sk-0123456789abcdef\r\nHost: notary.test\r\nConnection: close\r\n\r\n";
+
+fn credential() -> std::ops::Range<usize> {
+    let at = CREDENTIAL_REQUEST.windows(19).position(|w| w == b"sk-0123456789abcdef").unwrap();
+    at..at + 19
+}
+
+/// The prover's disclosed `CATS_0` opens the request records: the verifier checks it against the
+/// signed `cats_commit`, opens every record under it and finds exactly the request, the credential
+/// in its hole included. Withheld, the receipt still verifies and opens nothing of the request.
+#[test]
+fn the_disclosed_client_secret_opens_the_request_records() {
+    let (pki, policy) = test_pki();
+    ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
+    let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let (n, seen) = run_against_test_server(&mut engine, pki, ServerFault::None, CREDENTIAL_REQUEST, &[credential()]);
+    let n = n.unwrap();
+    assert_eq!(n.release.client_application_traffic_secret, seen.cats, "the released secret is the server's CATS_0");
+    assert_eq!(n.statement.cats_commitment, pqtlsn_mpc::quorum::cats_commitment(&seen.cats));
+    let (r, _) = receipt_split(&n, Engine::Authenticated, Disclose::ALL, pqtlsn_mpc::keyupdate::RequestSplit::Joint, (3, 2), &[0, 2]);
+    let v = Receipt::from_bytes(&r.to_bytes()).unwrap().verify().unwrap();
+    assert_eq!(v.request_plaintext, Some(vec![CREDENTIAL_REQUEST.to_vec()]));
+    assert_eq!(v.requests[0].hidden, vec![(credential(), pqtlsn_tls::request::ByteClass::Printable)]);
+    // Withheld: the same receipt with no client secret verifies, its request unopened.
+    let withheld = Receipt { disclosed_cats: None, ..r.clone() };
+    let v = withheld.verify().unwrap();
+    assert_eq!((v.request_plaintext, v.response_plaintext.as_deref()), (None, Some(RESPONSE)));
+}
+
+/// A disclosed client secret other than the one the statement commits to is refused before it
+/// opens anything; and a statement that commits to a secret under which the carried records do not
+/// open (here the server's `SATS_0` in `CATS_0`'s place) is refused when the records are opened, so
+/// the verifier reads the records under the committed key and does not take the commitment alone.
+#[test]
+fn a_disclosed_client_secret_other_than_the_committed_one_is_refused() {
+    let (pki, policy) = test_pki();
+    ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
+    let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let (n, seen) = run_against_test_server(&mut engine, pki, ServerFault::None, CREDENTIAL_REQUEST, &[credential()]);
+    let n = n.unwrap();
+    let (r, _) = receipt_split(&n, Engine::Authenticated, Disclose::ALL, pqtlsn_mpc::keyupdate::RequestSplit::Joint, (3, 2), &[0, 2]);
+    r.verify().unwrap();
+    let mut other = r.clone();
+    other.disclosed_cats.as_mut().unwrap()[31] ^= 1;
+    assert!(matches!(other.verify(), Err(MpcError::Refused("the disclosed client secret is not the one the seats committed to"))));
+    let mut short = r.clone();
+    short.disclosed_cats.as_mut().unwrap().pop();
+    assert!(matches!(short.verify(), Err(MpcError::Refused("the disclosed client secret is not the one the seats committed to"))));
+    // The statement signs a commitment to SATS_0 as the client secret, and the receipt discloses
+    // it: the commitment opens, the request records do not.
+    let mut m = n.clone();
+    m.statement.cats_commitment = pqtlsn_mpc::quorum::cats_commitment(&seen.sats);
+    m.release.client_application_traffic_secret = seen.sats.clone();
+    let (r, _) = receipt_split(&m, Engine::Authenticated, Disclose::ALL, pqtlsn_mpc::keyupdate::RequestSplit::Joint, (3, 2), &[0, 2]);
+    assert!(matches!(r.verify(), Err(MpcError::Refused("a request record does not open under the disclosed client secret"))));
+}
+
+/// Across a client `KeyUpdate` (the clear engine's split): the head opens under `CATS_0`, then the
+/// `KeyUpdate`, then the tail under `CATS_1`, which the disclosed `CATS_0` determines; the verifier
+/// finds exactly the request. The same records under a statement that signs a joint request (no
+/// `KeyUpdate`) are refused.
+#[test]
+fn the_disclosed_client_secret_opens_the_records_across_a_key_update() {
+    use pqtlsn_mpc::keyupdate::RequestSplit;
+    let (pki, policy) = test_pki();
+    ROOT.with(|r| *r.borrow_mut() = Some(pki.root_der.clone()));
+    let mut engine = ClearEngine::new(NamedGroup::MlKem1024, CipherSuite::ChaCha20Poly1305Sha256, policy);
+    let split = RequestSplit::KeyUpdate { ask_server: false };
+    engine.request_split = split;
+    let (n, seen) = run_against_test_server(&mut engine, pki, ServerFault::None, CREDENTIAL_REQUEST, &[credential()]);
+    let n = n.unwrap();
+    assert_eq!((seen.request.as_slice(), seen.client_updates), (CREDENTIAL_REQUEST, 1));
+    assert_eq!(n.request_records.len(), 3, "head, KeyUpdate, tail");
+    let (r, _) = receipt_split(&n, Engine::Authenticated, Disclose::ALL, split, (3, 2), &[0, 2]);
+    let v = r.verify().unwrap();
+    assert_eq!(v.request_plaintext, Some(vec![CREDENTIAL_REQUEST.to_vec()]));
+    let (joint, _) = receipt_split(&n, Engine::Authenticated, Disclose::ALL, RequestSplit::Joint, (3, 2), &[0, 2]);
+    assert!(matches!(joint.verify(), Err(MpcError::Refused("a request record is neither application data nor the signed split's KeyUpdate"))));
+    // The response's secret alone discloses nothing of the request.
+    let (resp_only, _) = receipt_split(&n, Engine::Authenticated, Disclose::RESPONSE, split, (3, 2), &[0, 2]);
+    assert_eq!(resp_only.verify().unwrap().request_plaintext, None);
 }

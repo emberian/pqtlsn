@@ -590,7 +590,11 @@ fn run(c: &Combination) -> Result<Ran, String> {
     }
 
     // The receipt, off-chain, against the account as a verifier reads it.
-    let receipt = pqtlsn_mpc::receipt::Receipt::new(&n, vec![seat_link().public_key()], true);
+    let receipt = <pqtlsn_mpc::receipt::Receipt as pqtlsn_mpc::receipt::ReceiptExt>::new(
+        &n,
+        vec![seat_link().public_key()],
+        pqtlsn_mpc::receipt::Disclose::ALL,
+    );
     let verified = pqtlsn_sol_seat::receipt::verify_on_chain(&receipt, &*chain, &req)
         .map_err(|e| format!("the receipt does not verify against the chain: {e}"))?;
     let digest = pqtlsn_mpc::quorum::statement_digest(&n.release.signed_message).ok_or("no statement")?;
@@ -889,6 +893,7 @@ fn backstop(chain: &Arc<Chain>, c: &Combination) -> Result<Option<&'static str>,
         template: [0; 32],
         req_commit: [0x54; 32],
         sats_commit: [0x53; 32],
+        cats_commit: [0x55; 32],
         seat_keys: [0x56; 32],
         share_root: [0; 32],
     };

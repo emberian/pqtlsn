@@ -143,7 +143,8 @@ fn a_session_of_four_requests_makes_four_records() {
         assert_eq!(completeness_each(&n.response_plaintext, &["GET"; 4]).unwrap(), [Completeness::Complete; 4]);
         assert_eq!(n.statement.request_template, pqtlsn_tls::request::list_digest(&list));
         assert_eq!(s.phases.iter().filter(|p| p.name == "request-next").count(), 3);
-        let v = pqtlsn_mpc::Receipt::new(&n, s.seat_keys(), true).verify().unwrap();
+        let v = pqtlsn_mpc::ReceiptExt::verify(&<pqtlsn_mpc::Receipt as pqtlsn_mpc::ReceiptExt>::new(&n, s.seat_keys(), pqtlsn_mpc::Disclose::ALL))
+            .unwrap();
         assert_eq!(v.requests.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), ["/item/0", "/item/1", "/item/2", "/item/3"]);
         assert_eq!(v.http, Some(vec![Completeness::Complete; 4]));
         println!("{engine:?}\n{}", s.report());
@@ -376,7 +377,7 @@ impl HandshakeEngine for SlowRequest {
     fn server_flight(&mut self, records: &[Vec<u8>]) -> pqtlsn_mpc::Result<pqtlsn_mpc::session::FlightOutcome> {
         self.inner.server_flight(records)
     }
-    fn application_keys(&mut self) -> pqtlsn_mpc::Result<[u8; 32]> {
+    fn application_keys(&mut self) -> pqtlsn_mpc::Result<pqtlsn_mpc::quorum::SecretCommitments> {
         self.inner.application_keys()
     }
     fn encrypt_request(&mut self, requests: &[pqtlsn_tls::request::Request]) -> pqtlsn_mpc::Result<Vec<Vec<u8>>> {
@@ -385,9 +386,6 @@ impl HandshakeEngine for SlowRequest {
     }
     fn next_request(&mut self) -> pqtlsn_mpc::Result<Vec<u8>> {
         self.inner.next_request()
-    }
-    fn client_update_secret(&self) -> Option<Vec<u8>> {
-        self.inner.client_update_secret()
     }
     fn prepare_request(&mut self, server_name: &str, requests: &[pqtlsn_tls::request::Request]) -> pqtlsn_mpc::Result<()> {
         self.inner.prepare_request(server_name, requests)

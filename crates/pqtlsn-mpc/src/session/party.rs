@@ -35,6 +35,8 @@ pub struct SessionParty {
     pub(crate) resp_commit: Option<[u8; 32]>,
     /// [`crate::quorum::sats_commitment`], output by the application stage.
     pub(crate) sats_commitment: Option<[u8; 32]>,
+    /// [`crate::quorum::cats_commitment`], output by the application stage with the SATS one.
+    pub(crate) cats_commitment: Option<[u8; 32]>,
     /// Under deferred release: [`crate::quorum::pad_commitment`] of the prover's pad and
     /// salt, output by the application stage with the SATS commitment.
     pub(crate) pad_commitment: Option<[u8; 32]>,
@@ -70,9 +72,14 @@ pub struct SessionParty {
     pub(super) pending: std::collections::VecDeque<(Vec<u8>, Vec<ByteClass>)>,
     /// Prover: the pad on `SATS_0`.
     pub(crate) sats_pad: Option<Vec<u8>>,
-    /// Seat: its Shamir share and the salt of its commitment.
+    /// Prover: the pad on `CATS_0`.
+    pub(crate) cats_pad: Option<Vec<u8>>,
+    /// Seat: its Shamir share of `SATS_0 xor pad` and the salt of its commitment (which covers
+    /// [`Self::cats_share`] too).
     pub(crate) sats_share: Option<(Vec<u8>, [u8; 32])>,
-    /// Every seat's commitment to its share.
+    /// Seat: its Shamir share of `CATS_0 xor pad_c`.
+    pub(crate) cats_share: Option<Vec<u8>>,
+    /// Every seat's commitment to its two shares ([`share_commitment`]).
     pub(crate) share_commitments: Option<Vec<[u8; 32]>>,
     pub(crate) signed_statement: Option<Vec<u8>>,
     pub(crate) released: bool,
@@ -191,7 +198,7 @@ impl crate::respcheck::Engine for SessionParty {
 
 impl Drop for SessionParty {
     fn drop(&mut self) {
-        if let Some(p) = self.sats_pad.as_mut() {
+        for p in [self.sats_pad.as_mut(), self.cats_pad.as_mut(), self.cats_share.as_mut()].into_iter().flatten() {
             p.zeroize();
         }
         if let Some((s, _)) = self.sats_share.as_mut() {
@@ -236,6 +243,7 @@ impl SessionParty {
             server_chain: None,
             resp_commit: None,
             sats_commitment: None,
+            cats_commitment: None,
             pad_commitment: None,
             masked_commitment: None,
             pad_salt: None,
@@ -251,7 +259,9 @@ impl SessionParty {
             request_count: None,
             pending: std::collections::VecDeque::new(),
             sats_pad: None,
+            cats_pad: None,
             sats_share: None,
+            cats_share: None,
             share_commitments: None,
             signed_statement: None,
             released: false,
@@ -437,7 +447,9 @@ impl SessionParty {
     pub fn clear_secrets(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         out.extend(self.sats_share.as_ref().map(|(s, _)| s.clone()));
+        out.extend(self.cats_share.clone());
         out.extend(self.sats_pad.clone());
+        out.extend(self.cats_pad.clone());
         if let Some(h) = &self.handshake_secrets {
             out.push(h.client.clone());
             out.push(h.server.clone());
@@ -1050,8 +1062,9 @@ impl SessionParty {
         Ok((recs, verdicts))
     }
 
-    /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`.
-    pub fn application_keys(&mut self) -> Result<[u8; 32]> {
+    /// Application traffic keys, and the seats' commitments to their shares of `SATS_0 xor pad`
+    /// and `CATS_0 xor pad_c`.
+    pub fn application_keys(&mut self) -> Result<SecretCommitments> {
         if self.resumption.is_some() {
             return crate::resumption::application_keys(self);
         }
@@ -1059,9 +1072,9 @@ impl SessionParty {
         let hl = cfg.suite.hash().out_len();
         let handshake_hash = self.handshake_hash.clone().ok_or(MpcError::Protocol("verify the server flight first"))?;
         let master = self.master.take().ok_or(MpcError::Protocol("handshake secrets first"))?;
-        let (me, seats, t) = (self.party.me(), cfg.mode.seats(), cfg.mode.threshold());
-        // A seat: its Shamir coefficients.
-        let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { (t - 1) * hl });
+        let (me, seats) = (self.party.me(), cfg.mode.seats());
+        // The prover: its pads (and salt); a seat: its Shamir coefficients.
+        let mine = self.party.prg.bytes(if me == 0 { super::prover_release_len(&cfg) } else { super::seat_release_len(&cfg) });
         let mut hash = handshake_hash.clone();
         if me > 0 && self.party.fault == Fault::WrongTranscript {
             hash[0] ^= 1;
@@ -1084,60 +1097,76 @@ impl SessionParty {
         self.finish_application(&out, mine, kept)
     }
 
-    /// After an application stage (whatever engine built it): the commitment to `SATS_0` from
-    /// output `seats`, the client keys kept, and the seats' commitments to their shares of
-    /// `SATS_0 xor pad` (output `seat - 1`), broadcast and collected. `mine` is the prover's pad, or
-    /// a seat's own coefficients (wiped).
-    pub(crate) fn finish_application(&mut self, out: &crate::garble::StageResult, mut mine: Vec<u8>, client_keys: Vec<Handle>) -> Result<[u8; 32]> {
+    /// After an application stage (whatever engine built it): the commitments to `SATS_0` and
+    /// `CATS_0` from output `seats`, the client keys kept, and the seats' commitments to their
+    /// shares of `SATS_0 xor pad` and `CATS_0 xor pad_c` (output `seat - 1`), broadcast and
+    /// collected. `mine` is the prover's pads, or a seat's own coefficients (wiped).
+    pub(crate) fn finish_application(
+        &mut self,
+        out: &crate::garble::StageResult,
+        mut mine: Vec<u8>,
+        client_keys: Vec<Handle>,
+    ) -> Result<SecretCommitments> {
         let cfg = self.cfg;
         let (me, seats, hl) = (self.party.me(), cfg.mode.seats(), cfg.suite.hash().out_len());
         // Seats are named by their seat index (`1..=N`) in commitments.
         let my_seat = self.party.net.id();
-        // Output `seats`: the SATS commitment, then under deferred release the pad commitment and
-        // under sealed release the masked-secret commitment.
+        // Output `seats`: the SATS and CATS commitments, then under deferred release the pad
+        // commitment and under sealed release the masked-secret commitment.
         let public_out = from_bits(out.outputs[seats].as_ref().expect("public output"));
         let (deferred, sealed) = (cfg.release == pqtlsn_wire::table::Release::Deferred, cfg.release == pqtlsn_wire::table::Release::Sealed);
-        if public_out.len() != if cfg.release.deferred() { 64 } else { 32 } {
+        if public_out.len() != if cfg.release.deferred() { 96 } else { 64 } {
             return Err(MpcError::Malformed("application stage commitments"));
         }
-        let sats_commitment: [u8; 32] = public_out[..32].try_into().expect("32 bytes");
-        self.sats_commitment = Some(sats_commitment);
-        self.pad_commitment = deferred.then(|| public_out[32..].try_into().expect("32 bytes"));
-        self.masked_commitment = sealed.then(|| public_out[32..].try_into().expect("32 bytes"));
+        let commitments =
+            SecretCommitments { sats: public_out[..32].try_into().expect("32 bytes"), cats: public_out[32..64].try_into().expect("32 bytes") };
+        self.sats_commitment = Some(commitments.sats);
+        self.cats_commitment = Some(commitments.cats);
+        self.pad_commitment = deferred.then(|| public_out[64..].try_into().expect("32 bytes"));
+        self.masked_commitment = sealed.then(|| public_out[64..].try_into().expect("32 bytes"));
         self.client_keys = Some(client_keys);
         let sid = self.party.sid;
         if me == 0 {
-            // The pad, then under deferred release the salt of its commitment (`sats_release`).
+            // The pad, under deferred release the salt of its commitment, then the pad on CATS_0
+            // ([`super::release_secrets`]).
             if mine.len() != super::prover_release_len(&cfg) {
                 return Err(MpcError::Protocol("the prover's release inputs"));
             }
+            let cats_pad = mine.split_off(mine.len() - hl);
             let salt = mine.split_off(hl);
             self.pad_salt = deferred.then(|| salt.as_slice().try_into().expect("32 bytes"));
             self.sats_pad = Some(core::mem::take(&mut mine));
+            self.cats_pad = Some(cats_pad);
             self.party.net.broadcast(&[])?;
         } else {
             mine.zeroize();
-            let mut share = from_bits(out.outputs[my_seat - 1].as_ref().expect("own share"));
+            let mut both = from_bits(out.outputs[my_seat - 1].as_ref().expect("own shares"));
+            if both.len() != 2 * hl {
+                return Err(MpcError::Malformed("the release's shares"));
+            }
+            let cats_share = both.split_off(hl);
+            let mut share = both;
             if self.party.fault == Fault::WrongShareCommitted {
                 share[0] ^= 1;
             }
             let salt = self.party.prg.seed();
-            self.party.net.broadcast(&commitment(b"sats-share", &sid, my_seat, &share, &salt))?;
+            self.party.net.broadcast(&share_commitment(&sid, my_seat, &share, &cats_share, &salt))?;
             self.sats_share = Some((share, salt));
+            self.cats_share = Some(cats_share);
         }
         let got = self.party.net.recv_broadcasts()?;
         let mut coms = Vec::with_capacity(seats);
         for seat in 1..=seats {
             if seat == my_seat {
                 let (share, salt) = self.sats_share.as_ref().expect("just set");
-                coms.push(commitment(b"sats-share", &sid, my_seat, share, salt));
+                coms.push(share_commitment(&sid, my_seat, share, self.cats_share.as_ref().expect("just set"), salt));
             } else {
                 coms.push(<[u8; 32]>::try_from(got[seat].as_slice()).map_err(|_| MpcError::Malformed("share commitment"))?);
             }
         }
         self.party.net.check_broadcasts()?;
         self.share_commitments = Some(coms);
-        Ok(sats_commitment)
+        Ok(commitments)
     }
 
     /// The records of the first request of this session's list, in order; the list's other
@@ -1394,11 +1423,11 @@ impl SessionParty {
         Ok(())
     }
 
-    /// [`keyupdate::client_update_commitment`] of `CATS_1`, all zero without a key update (or, at
-    /// the prover, before the response is committed).
+    /// `CATS_1` after a client key update: at a seat from the key-update stage, at the prover
+    /// from the seats once the response is committed or, under a prover-held tail, its own.
     #[must_use]
-    pub fn client_update_commitment(&self) -> [u8; 32] {
-        self.client_update.as_deref().map(keyupdate::client_update_commitment).unwrap_or_default()
+    pub fn client_update(&self) -> Option<&[u8]> {
+        self.client_update.as_deref()
     }
 }
 

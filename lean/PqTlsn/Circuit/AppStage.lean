@@ -3,12 +3,14 @@ import PqTlsn.Circuit.Handshake
 /-! # `PqTlsn.Circuit.AppStage` — the SHA-256 application stage's computed outputs
 
 `session::application_stage` derives, from the master secret and the transcript hash through the
-server `Finished`, `CATS_0 ‖ SATS_0 ‖ key ‖ iv` (RFC 8446 §7.1/§7.3) and the
-commitment `Keccak-256("pqtlsn/sats" ‖ SATS_0)` every party receives (`0x01` padding, as Solana's
-`sol_keccak256` computes it, so a program can open it; `pqtlsn_sol_wire::digest::sats_commitment`), for a client write key of `kl` bytes (32 for
-ChaCha20-Poly1305, 16 for AES-128-GCM). `appStage_eval` states that the emitted program outputs
-exactly these `108 + kl` bytes. What the stage adds outside the program (the prover's pad on `SATS_0`
-and the Shamir sharing of the padded value) is XOR-only. -/
+server `Finished`, `CATS_0 ‖ SATS_0 ‖ key ‖ iv` (RFC 8446 §7.1/§7.3) and the commitments
+`Keccak-256("pqtlsn/sats" ‖ SATS_0)` and `Keccak-256("pqtlsn/cats" ‖ CATS_0)` every party receives
+(`0x01` padding, as Solana's `sol_keccak256` computes it, so a program can open them;
+`pqtlsn_wire::digest::sats_commitment`, `pqtlsn_wire::digest::cats_commitment`), for a client
+write key of `kl` bytes (32 for ChaCha20-Poly1305, 16 for AES-128-GCM). `appStage_eval` states that
+the emitted program outputs exactly these `140 + kl` bytes. What the stage adds outside the program
+(the prover's pads on `SATS_0` and `CATS_0` and the Shamir sharing of the padded values) is the
+release programs of `PqTlsn.Circuit.Release`. -/
 
 namespace PqTlsn.Circuit.AppStage
 
@@ -20,6 +22,9 @@ set_option autoImplicit false
 
 /-- `"pqtlsn/sats"`. -/
 def satsDomain : List UInt8 := [0x70, 0x71, 0x74, 0x6c, 0x73, 0x6e, 0x2f, 0x73, 0x61, 0x74, 0x73]
+
+/-- `"pqtlsn/cats"`. -/
+def catsDomain : List UInt8 := [0x70, 0x71, 0x74, 0x6c, 0x73, 0x6e, 0x2f, 0x63, 0x61, 0x74, 0x73]
 
 /-- The Keccak-256 input lanes of a 136-byte block of byte forms, as `keccakInput` lays them out
 (seventeen rate lanes, the capacity zero). -/
@@ -86,7 +91,8 @@ theorem pfresh_kP {blk : List Byte} {k : Nat} (hb : BytesBelow k blk) :
     | none => rfl
     | some y => exact Lin.below_mono (ho y (List.mem_of_getElem? hg)) hm'
 
-/-- The Keccak-256 padding of a 43-byte message (`"pqtlsn/sats"` and a 32-byte secret). -/
+/-- The Keccak-256 padding of a 43-byte message (`"pqtlsn/sats"` or `"pqtlsn/cats"` and a
+32-byte secret). -/
 def satsPad32 : List UInt8 := [0x01] ++ List.replicate 91 0 ++ [0x80]
 
 /-- The application stage for a client write key of `kl` bytes (32 for ChaCha20-Poly1305 and
@@ -99,13 +105,16 @@ def appStageP (kl : Nat) : PB (List Byte) := do
   let key ← expandLabelP ck "key" [] kl
   let iv ← expandLabelP ck "iv" [] 12
   let c ← kP (constBytes satsDomain ++ sats ++ constBytes satsPad32)
-  pure (cats ++ sats ++ key ++ iv ++ c)
+  let cc ← kP (constBytes catsDomain ++ cats ++ constBytes satsPad32)
+  pure (cats ++ sats ++ key ++ iv ++ c ++ cc)
 
-/-- `CATS_0 ‖ SATS_0 ‖ key(kl) ‖ iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
+/-- `CATS_0 ‖ SATS_0 ‖ key(kl) ‖ iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0) ‖
+Keccak-256("pqtlsn/cats" ‖ CATS_0)`. -/
 def appStageSpec (kl : Nat) (ms hh : List UInt8) : List UInt8 :=
   let cats := deriveSecret ms "c ap traffic" hh
   let sats := deriveSecret ms "s ap traffic" hh
-  cats ++ sats ++ expandLabel cats "key" [] kl ++ expandLabel cats "iv" [] 12 ++ keccak256 (satsDomain ++ sats)
+  cats ++ sats ++ expandLabel cats "key" [] kl ++ expandLabel cats "iv" [] 12 ++ keccak256 (satsDomain ++ sats) ++
+    keccak256 (catsDomain ++ cats)
 
 theorem BsDen.drop {w : Nat → Bool} {xs : List Byte} {bs : List UInt8} (h : BsDen w xs bs) (n : Nat) :
     BsDen w (xs.drop n) (bs.drop n) := by
@@ -126,14 +135,16 @@ theorem appStageP_sound (kl : Nat) (ms hh : List UInt8) (hms : ms.length = 32) :
   let S := deriveSecret ms "s ap traffic" hh
   have hC : C.length ≤ 64 := by simp [C, deriveSecret_length]
   have hlen : (satsDomain ++ S).length = 43 := by simp [S, satsDomain, deriveSecret_length]
+  have hclen : (catsDomain ++ C).length = 43 := by simp [C, catsDomain, deriveSecret_length]
   refine PSound.bind (hmacKeyP_sound _ ms) fun mk => ?_
   refine PSound.bind (expandLabelP_sound mk "c ap traffic" _ 32 ms hh (by omega)) fun cats => ?_
   refine PSound.bind (expandLabelP_sound mk "s ap traffic" _ 32 ms hh (by omega)) fun sats => ?_
   refine PSound.bind (hmacKeyP_sound cats C) fun ck => ?_
   refine PSound.bind (expandLabelP_sound ck "key" [] kl C [] hC) fun key => ?_
   refine PSound.bind (expandLabelP_sound ck "iv" [] 12 C [] hC) fun iv => ?_
-  refine PSound.bind (kP_sound _ (satsDomain ++ S) (by omega)) fun c => PSound.pure _ ?_
-  intro w hc hiv hkey hck hsats hcats hmk hm hh'
+  refine PSound.bind (kP_sound _ (satsDomain ++ S) (by omega)) fun c => ?_
+  refine PSound.bind (kP_sound _ (catsDomain ++ C) (by omega)) fun cc => PSound.pure _ ?_
+  intro w hcc hc hiv hkey hck hsats hcats hmk hm hh'
   have k := hmk hm
   have kc : BsDen w cats C := hcats k hh'
   have ks : BsDen w sats S := hsats k hh'
@@ -143,7 +154,11 @@ theorem appStageP_sound (kl : Nat) (ms hh : List UInt8) (hms : ms.length = 32) :
   have e : keccak256Block (satsDomain ++ S) = satsDomain ++ S ++ satsPad32 := by
     simp [keccak256Block, hlen, satsPad32, List.append_assoc]
   rw [← e] at hblk
-  exact (((kc.append ks).append (hkey kck e0)).append (hiv kck e0)).append (hc hblk)
+  have hcblk := ((BsDen.const w catsDomain).append kc).append (BsDen.const w satsPad32)
+  have ec : keccak256Block (catsDomain ++ C) = catsDomain ++ C ++ satsPad32 := by
+    simp [keccak256Block, hclen, satsPad32, List.append_assoc]
+  rw [← ec] at hcblk
+  exact ((((kc.append ks).append (hkey kck e0)).append (hiv kck e0)).append (hc hblk)).append (hcc hcblk)
 
 theorem pfresh_appStageP (kl : Nat) : PFresh (appStageP kl) 512 fun n d => BytesBelow n d := by
   unfold appStageP
@@ -157,11 +172,13 @@ theorem pfresh_appStageP (kl : Nat) : PFresh (appStageP kl) 512 fun n d => Bytes
   refine PFresh.bind (pfresh_expandLabelP (hck.mono h5) (BytesBelow.nil _) _ _) fun iv n6 h6 hiv => ?_
   refine PFresh.bind (pfresh_kP (((BytesBelow.const _ _).append (hsats.mono (by omega))).append (BytesBelow.const _ _)))
     fun c n7 h7 hc => ?_
-  exact PFresh.pure _ fun n8 h8 =>
-    (((((hcats.mono (by omega)).append (hsats.mono (by omega))).append (hkey.mono (by omega))).append
-      (hiv.mono (by omega))).append (hc.mono h8))
+  refine PFresh.bind (pfresh_kP (((BytesBelow.const _ _).append (hcats.mono (by omega))).append (BytesBelow.const _ _)))
+    fun cc n8 h8 hcc => ?_
+  exact PFresh.pure _ fun n9 h9 =>
+    ((((((hcats.mono (by omega)).append (hsats.mono (by omega))).append (hkey.mono (by omega))).append
+      (hiv.mono (by omega))).append (hc.mono (by omega))).append (hcc.mono h9))
 
-/-- 512 inputs (master secret, then the transcript hash), `108 + kl` output bytes. -/
+/-- 512 inputs (master secret, then the transcript hash), `140 + kl` output bytes. -/
 def appStageProg (kl : Nat) : Prog := program 512 (appStageP kl) fun d => d.flatMap fun x => x.toList
 
 theorem appStageProg_wf (kl : Nat) : (appStageProg kl).Wf = true := PFresh.wf (pfresh_appStageP kl) _
@@ -169,9 +186,10 @@ theorem appStageProg_wf (kl : Nat) : (appStageProg kl).Wf = true := PFresh.wf (p
 /-- **The emitted application-stage program.** For a key length `kl ≤ 32`, evaluating
 `appStageProg kl` from the bits of the master secret `ms` and the transcript hash `hh`, output
 `8 i + b` is bit `b` of byte `i` of
-`CATS_0 ‖ SATS_0 ‖ key(kl) ‖ iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0)` (RFC 8446 §7.1, §7.3). -/
+`CATS_0 ‖ SATS_0 ‖ key(kl) ‖ iv(12) ‖ Keccak-256("pqtlsn/sats" ‖ SATS_0) ‖
+Keccak-256("pqtlsn/cats" ‖ CATS_0)` (RFC 8446 §7.1, §7.3). -/
 theorem appStage_eval (kl : Nat) (hkl : kl ≤ 32) (ms hh : List UInt8) (hms : ms.length = 32) (hhh : hh.length = 32) :
-    ∀ (i : Nat) (_ : i < 108 + kl) (b : Nat) (_ : b < 8),
+    ∀ (i : Nat) (_ : i < 140 + kl) (b : Nat) (_ : b < 8),
       ((appStageProg kl).outputs.getD (8 * i + b) (Lin.const false)).val ((appStageProg kl).eval (bytesInput (ms ++ hh))) =
         ((appStageSpec kl ms hh).getD i 0).toBitVec.getLsbD b := by
   intro i hi b hb
@@ -192,54 +210,77 @@ theorem appStage_eval (kl : Nat) (hkl : kl ≤ 32) (ms hh : List UInt8) (hms : m
   have h := (appStageP_sound kl ms hh hms).program 512 _ w ((appStageProg kl).eval_sat (appStageProg_wf kl) _) hm hh'
   show (((((appStageP kl).run 512).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false))).val w = _
   rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
-  have hl : (appStageSpec kl ms hh).length = 108 + kl := by
+  have hl : (appStageSpec kl ms hh).length = 140 + kl := by
     simp [appStageSpec, deriveSecret_length, expandLabel, hkdfExpand1, hmac, sha256_length, keccak256]; omega
   exact h.2 i (by rw [h.1, hl]; exact hi) b hb
 
-/-! ## The commitment alone
+/-! ## A commitment alone
 
 For an engine whose application stage is composed elsewhere (`pqtlsn_mpc::resumption`): the
-program from `SATS_0` (32 bytes) to `Keccak-256("pqtlsn/sats" ‖ SATS_0)`. -/
+program from a 32-byte secret `S` to `Keccak-256(dom ‖ S)` for an 11-byte domain, instantiated at
+`"pqtlsn/sats"` (`SATS_0`) and `"pqtlsn/cats"` (`CATS_0`). -/
 
-def satsCommitP : PB (List Byte) := kP (constBytes satsDomain ++ inBytes 0 32 ++ constBytes satsPad32)
+def commitP (dom : List UInt8) : PB (List Byte) := kP (constBytes dom ++ inBytes 0 32 ++ constBytes satsPad32)
 
-theorem satsCommitP_sound (S : List UInt8) (hS : S.length = 32) :
-    PSound satsCommitP fun w d => BsDen w (inBytes 0 32) S → BsDen w d (keccak256 (satsDomain ++ S)) := by
-  unfold satsCommitP
-  have hlen : (satsDomain ++ S).length = 43 := by simp [satsDomain, hS]
-  refine PSound.mono (kP_sound _ (satsDomain ++ S) (by omega)) fun w d h hs => h ?_
-  have hblk := ((BsDen.const w satsDomain).append hs).append (BsDen.const w satsPad32)
-  have e : keccak256Block (satsDomain ++ S) = satsDomain ++ S ++ satsPad32 := by
+theorem commitP_sound (dom : List UInt8) (hdom : dom.length = 11) (S : List UInt8) (hS : S.length = 32) :
+    PSound (commitP dom) fun w d => BsDen w (inBytes 0 32) S → BsDen w d (keccak256 (dom ++ S)) := by
+  unfold commitP
+  have hlen : (dom ++ S).length = 43 := by simp [hdom, hS]
+  refine PSound.mono (kP_sound _ (dom ++ S) (by omega)) fun w d h hs => h ?_
+  have hblk := ((BsDen.const w dom).append hs).append (BsDen.const w satsPad32)
+  have e : keccak256Block (dom ++ S) = dom ++ S ++ satsPad32 := by
     simp [keccak256Block, hlen, satsPad32, List.append_assoc]
   rw [e]
   exact hblk
 
-theorem pfresh_satsCommitP : PFresh satsCommitP 256 fun n d => BytesBelow n d :=
+theorem pfresh_commitP (dom : List UInt8) : PFresh (commitP dom) 256 fun n d => BytesBelow n d :=
   pfresh_kP (((BytesBelow.const _ _).append (inBytes_below 0 32 256 (by decide))).append (BytesBelow.const _ _))
 
-/-- 256 inputs (`SATS_0`), 32 output bytes. -/
-def satsCommitProg : Prog := program 256 satsCommitP fun d => d.flatMap fun x => x.toList
+/-- 256 inputs (the secret), 32 output bytes. -/
+def commitProg (dom : List UInt8) : Prog := program 256 (commitP dom) fun d => d.flatMap fun x => x.toList
 
-theorem satsCommitProg_wf : satsCommitProg.Wf = true := PFresh.wf pfresh_satsCommitP _
+theorem commitProg_wf (dom : List UInt8) : (commitProg dom).Wf = true := PFresh.wf (pfresh_commitP dom) _
+
+/-- Evaluating `commitProg dom` from the bits of a 32-byte `S`, output `8 i + b` is bit `b` of
+byte `i` of `Keccak-256(dom ‖ S)`, for any 11-byte domain. -/
+theorem commit_eval (dom : List UInt8) (hdom : dom.length = 11) (S : List UInt8) (hS : S.length = 32) :
+    ∀ (i : Nat) (_ : i < 32) (b : Nat) (_ : b < 8),
+      ((commitProg dom).outputs.getD (8 * i + b) (Lin.const false)).val ((commitProg dom).eval (bytesInput S)) =
+        ((keccak256 (dom ++ S)).getD i 0).toBitVec.getLsbD b := by
+  intro i hi b hb
+  let w := (commitProg dom).eval (bytesInput S)
+  have hin : ∀ t, t < 256 → w t = bytesInput S t :=
+    fun t ht => (commitProg dom).eval_input (commitProg_wf dom) _ t ht
+  have hm := inBytes_den w 0 S fun j hj c hc => by
+    rw [hin _ (by omega)]
+    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega]
+  rw [hS] at hm
+  have h := (commitP_sound dom hdom S hS).program 256 _ w ((commitProg dom).eval_sat (commitProg_wf dom) _) hm
+  show ((((commitP dom).run 256).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false)).val w = _
+  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
+  have hl : (keccak256 (dom ++ S)).length = 32 := by simp [keccak256]
+  exact h.2 i (by rw [h.1, hl]; exact hi) b hb
+
+/-- The commitment to `SATS_0` alone. -/
+def satsCommitProg : Prog := commitProg satsDomain
+
+/-- The commitment to `CATS_0` alone. -/
+def catsCommitProg : Prog := commitProg catsDomain
 
 /-- **The emitted commitment program.** Evaluating `satsCommitProg` from the bits of a 32-byte
 `S`, output `8 i + b` is bit `b` of byte `i` of `Keccak-256("pqtlsn/sats" ‖ S)`. -/
 theorem satsCommit_eval (S : List UInt8) (hS : S.length = 32) :
     ∀ (i : Nat) (_ : i < 32) (b : Nat) (_ : b < 8),
       (satsCommitProg.outputs.getD (8 * i + b) (Lin.const false)).val (satsCommitProg.eval (bytesInput S)) =
-        ((keccak256 (satsDomain ++ S)).getD i 0).toBitVec.getLsbD b := by
-  intro i hi b hb
-  let w := satsCommitProg.eval (bytesInput S)
-  have hin : ∀ t, t < 256 → w t = bytesInput S t :=
-    fun t ht => satsCommitProg.eval_input satsCommitProg_wf _ t ht
-  have hm := inBytes_den w 0 S fun j hj c hc => by
-    rw [hin _ (by omega)]
-    simp only [bytesInput, show (8 * (0 + j) + c) / 8 = j by omega, show (8 * (0 + j) + c) % 8 = c by omega]
-  rw [hS] at hm
-  have h := (satsCommitP_sound S hS).program 256 _ w (satsCommitProg.eval_sat satsCommitProg_wf _) hm
-  show (((satsCommitP.run 256).val.flatMap fun x => x.toList).getD (8 * i + b) (Lin.const false)).val w = _
-  rw [flatMap_getD_vec _ zeroB (fun j hj => by simp [zeroB]) i b hb]
-  have hl : (keccak256 (satsDomain ++ S)).length = 32 := by simp [keccak256]
-  exact h.2 i (by rw [h.1, hl]; exact hi) b hb
+        ((keccak256 (satsDomain ++ S)).getD i 0).toBitVec.getLsbD b :=
+  commit_eval satsDomain rfl S hS
+
+/-- **The emitted client-secret commitment program.** Evaluating `catsCommitProg` from the bits of
+a 32-byte `S`, output `8 i + b` is bit `b` of byte `i` of `Keccak-256("pqtlsn/cats" ‖ S)`. -/
+theorem catsCommit_eval (S : List UInt8) (hS : S.length = 32) :
+    ∀ (i : Nat) (_ : i < 32) (b : Nat) (_ : b < 8),
+      (catsCommitProg.outputs.getD (8 * i + b) (Lin.const false)).val (catsCommitProg.eval (bytesInput S)) =
+        ((keccak256 (catsDomain ++ S)).getD i 0).toBitVec.getLsbD b :=
+  commit_eval catsDomain rfl S hS
 
 end PqTlsn.Circuit.AppStage

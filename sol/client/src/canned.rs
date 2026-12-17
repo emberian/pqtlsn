@@ -174,6 +174,7 @@ pub fn session(ctx: &Context, sats: [u8; 32], sid: [u8; 32], records: Vec<Vec<u8
             template: ctx.template,
             req_commit: [0x22; 32],
             sats_commit: digest::sats_commitment(&Keccak256, &sats),
+            cats_commit: digest::cats_commitment(&Keccak256, &Keccak256.hashv(&[b"canned/cats", &sats])),
             seat_keys: [0x44; 32],
             share_root: [0x33; 32],
         },

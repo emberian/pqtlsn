@@ -69,7 +69,7 @@ pub struct Endorsement {
     pub attempt: u32,
     /// The seat's own account: of a request's listed seats, the one that served.
     pub seat: [u8; 32],
-    /// Keccak-256 of the 355 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
+    /// Keccak-256 of the 387 bytes of the session's `pqtlsn/statement` (kind 2), as `Commit`
     /// computes it from the statement it is given (`account::request::STATEMENT_DIGEST`).
     pub statement_digest: [u8; 32],
     /// `Keccak-256` of the response records the seat saw the prover commit to

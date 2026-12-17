@@ -562,6 +562,7 @@ mod tests {
                 template: z,
                 req_commit: z,
                 sats_commit: z,
+                cats_commit: z,
                 seat_keys: z,
                 share_root: z,
             };

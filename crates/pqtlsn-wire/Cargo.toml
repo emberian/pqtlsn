@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The notary's byte layouts: the digests a session commits to, the record commitments and their Merkle tree. no_std, no allocation, no dependencies; the Keccak-256 is supplied by the caller."
+description = "The notary's byte layouts: the statement and signed message, the digests a session commits to, the record commitments and their Merkle tree, and (feature alloc) the receipt and request template bytes. no_std, no dependencies; the Keccak-256 is supplied by the caller."
+
+[features]
+# The receipt and request template byte formats, which hold vectors.
+alloc = []
 
 [dependencies]
 
@@ -15,3 +19,8 @@ pqtlsn-crypto = { path = "../pqtlsn-crypto" }
 
 [lints]
 workspace = true
+
+# The known answers shared with lean/PqTlsn/Spec/WireKat.lean.
+[[test]]
+name = "lean_kat"
+required-features = ["alloc"]

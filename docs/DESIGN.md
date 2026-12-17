@@ -49,9 +49,10 @@ the release order `Deferred` (`pqtlsn_wire::table::Release`, the seam `pqtlsn_mp
   `mask_eval` and `padCommit_eval`) gives the seat `SATS_0 ⊕ pad`, where `SATS_0` is the server application traffic
   secret and the pad is the prover's, and gives both parties `sats_commit` (Keccak, theorem `satsCommit_eval`) and
   `pad_commit = Keccak-256("pqtlsn/pad" ‖ pad ‖ salt)`. Before the release nobody holds `SATS_0`.
-- **The statement `H_C`.** The notary's `pqtlsn/statement` v1, kind 2 (deferred release), 355 bytes
+- **The statement `H_C`.** The notary's `pqtlsn/statement` v2, kind 2 (deferred release), 387 bytes
   (`pqtlsn_wire::statement`): the session, the server's name and key, the transcript, the request template and
-  request-record commitment, `sats_commit`, the engine, `pad_commit`, a digest of the seat's ML-DSA-87 key, and the
+  request-record commitment, `sats_commit`, `cats_commit` (the commitment to the client's `CATS_0`, which the seat
+  hands the prover with its release so that the prover can open its request records), the engine, `pad_commit`, a digest of the seat's ML-DSA-87 key, and the
   32-byte context, which sol-pqtlsn sets to `Keccak-256("sol-pqtlsn/context/v2" ‖ program ‖ genesis ‖ request ‖
   submitter ‖ seat)` (`pqtlsn_sol_wire::context`). It names no response.
 - **Two engines**, recorded in the statement:
@@ -330,7 +331,7 @@ seat ends its wait at the commitment.
     so an endorsement of the first never commits the second;
   - `attempt` is the request's `ATTEMPT` (a `u32`, one more at each `Reopen`), so an endorsement of an earlier
     attempt fails the signature at `Commit`;
-  - `D` is the Keccak-256 of the statement's 355 bytes;
+  - `D` is the Keccak-256 of the statement's 387 bytes;
   - `R` is the Keccak-256 of the records the seat holds: under the response check exactly the prefix its commit
     rule admits of the records both parties checked; without it, the records the prover shows it before it endorses.
     A buffer of other records fails the signature at `Commit` and moves nothing;

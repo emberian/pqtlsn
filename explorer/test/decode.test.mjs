@@ -190,11 +190,11 @@ test("a statement of another tag, version, kind or length is refused, never read
   const b = unhex(F.statement.data);
   const bad = (f, why) => { const x = Uint8Array.from(b); const y = f(x) || x; assert.throws(() => L.statement(y), why); };
   bad((x) => { x[0] ^= 1; }, /not a pqtlsn\/statement/);
-  bad((x) => { x[16] = 2; }, /version 2/);
+  bad((x) => { x[16] = 1; }, /version 1/);
   bad((x) => { x[17] = 5; }, /kind 5/);
-  bad((x) => { x[17] = 3; }, /kind 3 statement is 319 bytes/);
-  bad((x) => x.subarray(0, x.length - 1), /354/);
-  bad((x) => cat(x, Uint8Array.of(0)), /356/);
+  bad((x) => { x[17] = 3; }, /kind 3 statement is 351 bytes/);
+  bad((x) => x.subarray(0, x.length - 1), /386/);
+  bad((x) => cat(x, Uint8Array.of(0)), /388/);
   // Kind 1: the same table, its last field the relayed response's commitment.
   const k1 = Uint8Array.from(b);
   k1[17] = L.L.statement_consts.KINDS.SHARED_RELAYED;
@@ -202,7 +202,7 @@ test("a statement of another tag, version, kind or length is refused, never read
   assert.equal(hex(s1.resp_commit), F.statement.pad_commit);
   assert.equal(s1.pad_commit, undefined);
   // Kind 3: its own table.
-  const k3 = cat(b.subarray(0, 286), Uint8Array.of(L.L.statement_consts.POSITIONS.OFF_PATH), b.subarray(323, 355));
+  const k3 = cat(b.subarray(0, 318), Uint8Array.of(L.L.statement_consts.POSITIONS.OFF_PATH), b.subarray(355, 387));
   k3[17] = L.L.statement_consts.KINDS.RESUMED;
   const s3 = L.statement(k3);
   assert.equal(s3.position, 1);

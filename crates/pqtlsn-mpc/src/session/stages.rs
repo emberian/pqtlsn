@@ -192,12 +192,13 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     let ms = b.carried(8 * hl);
     // The transcript hash through the server Finished: every party's first inputs.
     let (handshake_hash, agree) = transcript_input(&mut b, n, hl);
-    // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitment
-    // Keccak-256("pqtlsn/sats" ‖ SATS_0) ([`crate::quorum::sats_commitment`]): the Lean-emitted
+    // RFC 8446 §7.1/§7.3: SATS_0, the client write key and IV, and the commitments
+    // Keccak-256("pqtlsn/sats" ‖ SATS_0) and Keccak-256("pqtlsn/cats" ‖ CATS_0)
+    // ([`crate::quorum::sats_commitment`], [`crate::quorum::cats_commitment`]): the Lean-emitted
     // program `app_stage_sha256.prog` / `app_stage_sha384.prog`, proved to output
-    // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ commitment (`PqTlsn.Circuit.AppStage.appStage_eval`,
-    // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv ‖ SATS_0 (CATS_0 for a client
-    // KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
+    // CATS_0 ‖ SATS_0 ‖ key ‖ iv ‖ both commitments (`PqTlsn.Circuit.AppStage.appStage_eval`,
+    // `PqTlsn.Circuit.Stages384.app384_eval`). Kept: CATS_0 ‖ key ‖ iv ‖ SATS_0 (CATS_0 for a
+    // client KeyUpdate, [`keyupdate::key_update_stage`]; keeping costs no gate).
     // `app_stage_sha256_k16.prog` is the same program with the 16-byte key of
     // `TLS_AES_128_GCM_SHA256` (the length is inside the HkdfLabel).
     let key_len = cfg.suite.aead().key_len();
@@ -207,7 +208,7 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         (pqtlsn_crypto::kdf::HashAlg::Sha384, 32) => crate::xorand::Program::AppStageSha384,
         (alg, key_len) => unreachable!("no TLS 1.3 suite with {alg:?} and a {key_len}-byte key"),
     };
-    let (sats, keep, commitment) = {
+    let (secrets, keep) = {
         let (s, kv) = (8 * hl, 8 * (key_len + 12));
         let mut x = ms.clone();
         x.extend_from_slice(&handshake_hash);
@@ -217,9 +218,16 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
         // SATS_0 last: the response check derives the server key from it
         // (`crate::respcheck`); the session splits it off the client keys.
         keep.extend_from_slice(&out[s..2 * s]);
-        (out[s..2 * s].to_vec(), keep, out[2 * s + kv..].to_vec())
+        let c = 2 * s + kv;
+        let secrets = Secrets {
+            sats: out[s..2 * s].to_vec(),
+            cats: out[..s].to_vec(),
+            sats_commitment: out[c..c + 256].to_vec(),
+            cats_commitment: out[c + 256..].to_vec(),
+        };
+        (secrets, keep)
     };
-    let mut outputs = sats_release(&mut b, cfg, &sats, &commitment);
+    let mut outputs = release_secrets(&mut b, cfg, &secrets);
     outputs.push(agree_output(agree, n));
     let mut id_parts: Vec<&[u8]> = Vec::with_capacity(4);
     let suite_id = cfg.suite.id().to_be_bytes();
@@ -227,50 +235,70 @@ pub fn application_stage(cfg: &Config, master: &[Handle]) -> Stage {
     id_parts.push(&suite_id);
     id_parts.push(&shape);
     id_parts.push(AGREED);
-    // The release circuit (`sats_release`) in the id.
-    let release = release_id_part(cfg);
-    if !release.is_empty() {
-        id_parts.push(release);
-    }
+    // The release circuit (`release_secrets`) in the id.
+    id_parts.push(release_id_part(cfg));
     Stage { id: stage_id("application", &id_parts), circuit: b.finish(), carried: master.to_vec(), outputs, keep }
 }
 
-/// Bytes of the prover's inputs to the release ([`sats_release`]): its pad (the hash length),
-/// and under deferred release a 32-byte salt for the pad commitment (none under sealed release,
-/// which commits to the masked secret instead).
+/// Bytes of the prover's inputs to the release ([`release_secrets`]): its pad on `SATS_0` (the hash
+/// length), under deferred release a 32-byte salt for the pad commitment (none under sealed
+/// release, which commits to the masked secret instead), then its pad on `CATS_0` (the hash
+/// length).
 #[must_use]
 pub(crate) fn prover_release_len(cfg: &Config) -> usize {
     let salt = if cfg.release == pqtlsn_wire::table::Release::Deferred { 32 } else { 0 };
-    cfg.suite.hash().out_len() + salt
+    2 * cfg.suite.hash().out_len() + salt
 }
 
-/// The part of a stage id that names the circuit [`sats_release`] builds for `cfg`: one seat
-/// (the masked secret) or Shamir shares, with or without the pad commitment, or the masked
-/// secret with its commitment (sealed release).
+/// Bytes of a seat's inputs to the release ([`release_secrets`]): its coefficients of the two Shamir
+/// polynomials, `t - 1` of the hash length each (none with one seat).
+#[must_use]
+pub(crate) fn seat_release_len(cfg: &Config) -> usize {
+    2 * (cfg.mode.threshold() - 1) * cfg.suite.hash().out_len()
+}
+
+/// The part of a stage id that names the circuit [`release_secrets`] builds for `cfg`: one seat
+/// (the masked secrets) or Shamir shares, with or without the pad commitment, or the masked
+/// secret with its commitment (sealed release); every one releases `SATS_0` and `CATS_0`.
 pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
     use pqtlsn_wire::table::Release;
     match (cfg.mode.seats() == 1, cfg.release) {
-        (true, Release::Sealed) => b"sealed/masked-commit/one-seat-masked",
-        (true, Release::Deferred) => b"deferred/pad-commit/one-seat-masked",
-        (true, Release::Relayed) => b"one-seat-masked",
-        (false, Release::Deferred | Release::Sealed) => b"deferred/pad-commit",
-        (false, Release::Relayed) => b"",
+        (true, Release::Sealed) => b"sats+cats/sealed/masked-commit/one-seat-masked",
+        (true, Release::Deferred) => b"sats+cats/deferred/pad-commit/one-seat-masked",
+        (true, Release::Relayed) => b"sats+cats/one-seat-masked",
+        (false, Release::Deferred | Release::Sealed) => b"sats+cats/deferred/pad-commit",
+        (false, Release::Relayed) => b"sats+cats/shares",
     }
 }
 
-/// The release outputs of an application stage: `SATS_0 xor pad` (outputs `0 .. seats`, each
-/// seat's to that seat alone), and the commitment to `SATS_0` to every party (output `seats`).
-/// Declares, in order, the prover's pad (and salt, under deferred release) and the seats'
-/// coefficient inputs (none with one seat).
+/// The application stage's two first traffic secrets and their commitments, as wires.
+pub(crate) struct Secrets {
+    pub(crate) sats: Vec<Bit>,
+    pub(crate) cats: Vec<Bit>,
+    pub(crate) sats_commitment: Vec<Bit>,
+    pub(crate) cats_commitment: Vec<Bit>,
+}
+
+/// The release outputs of an application stage: `SATS_0 xor pad ‖ CATS_0 xor pad_c` (outputs
+/// `0 .. seats`, each seat's to that seat alone, as Shamir shares of each with more than one
+/// seat), and to every party the commitments to `SATS_0` and `CATS_0` (output `seats`). Declares,
+/// in order, the prover's pad on `SATS_0` (and salt, under deferred release) and its pad on
+/// `CATS_0`, and the seats' coefficient inputs of the two polynomials (none with one seat).
 ///
-/// With one seat (every deferred session) its output is `SATS_0 xor pad` itself, the
-/// Lean-emitted `release_masked_h32` / `release_masked_h48`
-/// (`PqTlsn.Circuit.Release.mask_eval`): the masked secret the seat signs and posts. With more,
-/// the outputs are Shamir shares, the Lean-emitted `release_shares_h32` / `release_shares_h48`
-/// (`PqTlsn.Circuit.Release.release_eval`): the polynomial with constant term `SATS_0 xor pad`
-/// and the seats' coefficients, zero above degree `t - 1`, at the points `1 ..= 16`.
+/// The two secrets are released alike, once the response is committed: `SATS_0` so that the
+/// response can be read, `CATS_0` so that the prover can open its request records to a relying
+/// party (`crate::receipt`). Neither is held by any party before then: a prover that held
+/// `CATS_0` while the server answered could seal request records of its own under the session's
+/// key, and one that held `SATS_0` could read the response before committing to it.
 ///
-/// Under deferred release output `seats` is followed by
+/// With one seat (every deferred session) its output is each secret xor its pad, the
+/// Lean-emitted `release_masked_h32` / `release_masked_h48` (`PqTlsn.Circuit.Release.mask_eval`):
+/// the masked `SATS_0` the seat signs and posts, then the masked `CATS_0`. With more, the outputs
+/// are Shamir shares, the Lean-emitted `release_shares_h32` / `release_shares_h48`
+/// (`PqTlsn.Circuit.Release.release_eval`): for each secret the polynomial with constant term the
+/// masked secret and the seats' coefficients, zero above degree `t - 1`, at the points `1 ..= 16`.
+///
+/// Under deferred release the public output is followed by
 /// `Keccak-256("pqtlsn/pad" || pad || salt)` (`pad_commit_h32` / `pad_commit_h48`,
 /// `PqTlsn.Circuit.Release.padCommit_eval`), which the seats sign. The prover hands the pad and
 /// the salt to the application with its response commitment, the application refuses them unless
@@ -279,14 +307,17 @@ pub(crate) fn release_id_part(cfg: &Config) -> &'static [u8] {
 /// fixed (a seat that did could seal records for an on-path party to inject), and a
 /// reconstruction that fails the SATS commitment is the seats' doing, never a wrong pad.
 ///
-/// Under sealed release (one seat) output `seats` is followed instead by
-/// `Keccak-256("pqtlsn/masked" || masked)` of the seat's own output wires (`masked_commit_h32` /
-/// `masked_commit_h48`, `PqTlsn.Circuit.Release.maskedCommit_eval`), and the prover inputs no
+/// Under sealed release (one seat) the public output is followed instead by
+/// `Keccak-256("pqtlsn/masked" || masked)` of the seat's masked `SATS_0` wires (`masked_commit_h32`
+/// / `masked_commit_h48`, `PqTlsn.Circuit.Release.maskedCommit_eval`), and the prover inputs no
 /// salt: the prover never posts its pad, so nothing would ever open a pad commitment, and the
 /// application checks the seat's release against this commitment. With the masked secret fixed by
 /// it, a pad opens the SATS commitment against it only if it is the prover's own, so whoever the
 /// prover hands its pad to checks it with no further commitment.
-pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitment: &[Bit]) -> Vec<Output> {
+///
+/// What an application posts and checks is the masked `SATS_0` alone; the masked `CATS_0` goes
+/// from the seat to the prover only ([`crate::quorum`]).
+pub(crate) fn release_secrets(b: &mut Builder, cfg: &Config, secrets: &Secrets) -> Vec<Output> {
     use crate::xorand::Program;
     let n = cfg.computing();
     let hl = cfg.suite.hash().out_len();
@@ -300,39 +331,49 @@ pub(crate) fn sats_release(b: &mut Builder, cfg: &Config, sats: &[Bit], commitme
         let program = if hl == 32 { Program::PadCommitH32 } else { Program::PadCommitH48 };
         program.prog().instantiate(b, &x)
     });
-    let mut x = sats.to_vec();
-    x.extend_from_slice(&pad);
+    let pad_c = b.inputs(0, 8 * hl);
+    let mut public = secrets.sats_commitment.clone();
+    public.extend_from_slice(&secrets.cats_commitment);
+    public.extend(pad_commit.into_iter().flatten());
     if seats == 1 {
         let program = if hl == 32 { Program::ReleaseMaskedH32 } else { Program::ReleaseMaskedH48 };
-        let masked = program.prog().instantiate(b, &x);
-        let mut public = commitment.to_vec();
-        public.extend(pad_commit.into_iter().flatten());
+        let masked = program.prog().instantiate(b, &[secrets.sats.as_slice(), &pad].concat());
+        let masked_c = program.prog().instantiate(b, &[secrets.cats.as_slice(), &pad_c].concat());
         if sealed {
             let program = if hl == 32 { Program::MaskedCommitH32 } else { Program::MaskedCommitH48 };
             public.extend(program.prog().instantiate(b, &masked));
         }
-        return vec![Output { bits: masked, to: vec![1] }, Output { bits: public, to: everyone(n) }];
+        return vec![Output { bits: [masked, masked_c].concat(), to: vec![1] }, Output { bits: public, to: everyone(n) }];
     }
-    // Every seat contributes to every coefficient: unknown unless all seats collude.
-    for k in 1..SHARE_POINTS {
-        if k < t {
-            let mut c = b.inputs(1, 8 * hl);
-            for s in 2..n {
-                let more = b.inputs(s, 8 * hl);
-                c = b.xor_many(&c, &more);
+    let shares = |b: &mut Builder, secret: &[Bit], pad: &[Bit]| -> Vec<Bit> {
+        let mut x = secret.to_vec();
+        x.extend_from_slice(pad);
+        // Every seat contributes to every coefficient: unknown unless all seats collude.
+        for k in 1..SHARE_POINTS {
+            if k < t {
+                let mut c = b.inputs(1, 8 * hl);
+                for s in 2..n {
+                    let more = b.inputs(s, 8 * hl);
+                    c = b.xor_many(&c, &more);
+                }
+                x.extend(c);
+            } else {
+                x.extend(core::iter::repeat_n(Bit::ZERO, 8 * hl));
             }
-            x.extend(c);
-        } else {
-            x.extend(core::iter::repeat_n(Bit::ZERO, 8 * hl));
         }
-    }
-    let program = if hl == 32 { Program::ReleaseSharesH32 } else { Program::ReleaseSharesH48 };
-    let all = program.prog().instantiate(b, &x);
-    // Output `j - 1` is seat `j`'s share, to seat `j` alone.
-    let mut outputs: Vec<Output> =
-        all.chunks(8 * hl).take(seats).enumerate().map(|(j, bits)| Output { bits: bits.to_vec(), to: vec![j + 1] }).collect();
-    let mut public = commitment.to_vec();
-    public.extend(pad_commit.into_iter().flatten());
+        let program = if hl == 32 { Program::ReleaseSharesH32 } else { Program::ReleaseSharesH48 };
+        program.prog().instantiate(b, &x)
+    };
+    let all_s = shares(b, &secrets.sats, &pad);
+    let all_c = shares(b, &secrets.cats, &pad_c);
+    // Output `j - 1` is seat `j`'s two shares, to seat `j` alone.
+    let mut outputs: Vec<Output> = all_s
+        .chunks(8 * hl)
+        .zip(all_c.chunks(8 * hl))
+        .take(seats)
+        .enumerate()
+        .map(|(j, (s, c))| Output { bits: [s, c].concat(), to: vec![j + 1] })
+        .collect();
     outputs.push(Output { bits: public, to: everyone(n) });
     outputs
 }

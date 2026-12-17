@@ -118,6 +118,10 @@ struct NotarizeArgs {
     /// (`pqtlsn verify --body`).
     #[arg(long)]
     disclose: bool,
+    /// Put the released client traffic secret in the receipt, so anyone can read the request,
+    /// its hidden bytes (a credential, a hidden body) included (`pqtlsn verify` opens it).
+    #[arg(long)]
+    disclose_request: bool,
     /// The notary: a seat daemon at `host:port` (`pqtlsn notary serve`). Without any `--notary*`
     /// (or `--quorum`) the notary runs in this process, as a demonstration.
     #[arg(long, value_name = "HOST:PORT")]
@@ -426,7 +430,7 @@ fn notarize_cmd(a: &NotarizeArgs, out: &Out) -> Result<(), String> {
         group: a.group,
         suite: a.suite,
         engine: a.engine.engine(),
-        disclose: a.disclose,
+        disclose: pqtlsn_mpc::Disclose { response: a.disclose, request: a.disclose_request },
         notary_holds_connection: a.notary_holds_connection,
         prover_tail: a.prover_tail,
         roots: Vec::new(),

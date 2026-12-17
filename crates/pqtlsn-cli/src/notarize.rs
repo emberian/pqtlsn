@@ -8,7 +8,7 @@ use clap::ValueEnum;
 use pqtlsn_crypto::tls13::{CipherSuite, NamedGroup};
 use pqtlsn_mpc::clear::ClearEngine;
 use pqtlsn_mpc::notarize::{notarize as mpc_notarize, Notarized, Request as MpcRequest, Timing};
-use pqtlsn_mpc::receipt::{Receipt, Verified};
+use pqtlsn_mpc::receipt::{Disclose, Receipt, ReceiptExt, Verified};
 use pqtlsn_mpc::release::{DeferredProver, DeferredSeat};
 use pqtlsn_mpc::remote::SeatKey;
 use pqtlsn_mpc::session::{Config, Engine, Mode, ResponseCheck, Session};
@@ -604,8 +604,9 @@ pub struct Options {
     pub group: GroupChoice,
     pub suite: SuiteChoice,
     pub engine: Engine,
-    /// Put the released server traffic secret in the receipt, so anyone can read the response.
-    pub disclose: bool,
+    /// Which released secrets the receipt carries: the server's, so anyone can read the response;
+    /// the client's, so anyone can read the request, its hidden bytes included.
+    pub disclose: Disclose,
     /// The seat holds the TCP connection to the server (`pqtlsn_mpc::relay`).
     pub notary_holds_connection: bool,
     /// Split the request before its private body, which this prover seals alone
@@ -631,7 +632,7 @@ impl Default for Options {
             group: GroupChoice::Auto,
             suite: SuiteChoice::Auto,
             engine: Engine::Authenticated,
-            disclose: false,
+            disclose: Disclose::NONE,
             notary_holds_connection: false,
             prover_tail: false,
             roots: Vec::new(),

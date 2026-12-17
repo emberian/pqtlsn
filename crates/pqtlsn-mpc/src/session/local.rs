@@ -409,7 +409,7 @@ impl HandshakeEngine for Session {
         Ok(all.into_iter().next().flatten())
     }
 
-    fn application_keys(&mut self) -> Result<[u8; 32]> {
+    fn application_keys(&mut self) -> Result<SecretCommitments> {
         let resumed = self.cfg.engine == Engine::Resumption;
         if self.parties[0].handshake_hash.is_none() || (!resumed && self.parties[0].master.is_none()) {
             return Err(MpcError::Protocol("verify the server flight first"));
@@ -422,10 +422,6 @@ impl HandshakeEngine for Session {
             return Err(MpcError::Protocol("application keys first"));
         }
         Self::agree(self.phase("response", |p| p.response((p.party.me() == 0).then_some(records)))?)
-    }
-
-    fn client_update_secret(&self) -> Option<Vec<u8>> {
-        self.parties[0].client_update.clone()
     }
 
     fn encrypt_request(&mut self, requests: &[Request]) -> Result<Vec<Vec<u8>>> {

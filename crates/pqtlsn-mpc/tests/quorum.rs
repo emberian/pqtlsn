@@ -10,7 +10,7 @@ use pqtlsn_mpc::error::MpcError;
 use pqtlsn_mpc::party::Fault;
 use pqtlsn_mpc::quorum::verify_release;
 use pqtlsn_mpc::session::{Config, HandshakeEngine, Mode, Session};
-use pqtlsn_mpc::Receipt;
+use pqtlsn_mpc::{Disclose, Receipt, ReceiptExt};
 
 const REQUEST: &[u8] =
     b"POST /v1/messages HTTP/1.1\r\nHost: notary.test\r\nx-api-key: sk-quorum-SECRETSECRETSECRET\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
@@ -79,7 +79,7 @@ fn three_of_four_quorum() {
     verify_release(&session.seat_keys(), 3, &n.release).unwrap();
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);
-    Receipt::new(&n, session.seat_keys(), true).verify().unwrap();
+    Receipt::new(&n, session.seat_keys(), Disclose::ALL).verify().unwrap();
     println!("{}", session.report());
 }
 
@@ -134,7 +134,7 @@ fn relayed_quorum_with_a_joint_request() {
     assert_eq!(seen.request, REQUEST);
     assert_eq!(n.release.server_application_traffic_secret, seen.sats);
     assert_eq!(n.response_plaintext, RESPONSE);
-    assert_eq!(Receipt::new(&n, session.seat_keys(), true).verify().unwrap().request_binding(), RequestBinding::Seat(1));
+    assert_eq!(Receipt::new(&n, session.seat_keys(), Disclose::ALL).verify().unwrap().request_binding(), RequestBinding::Seat(1));
     println!("{}", session.report());
 }
 
