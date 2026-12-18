@@ -376,7 +376,7 @@ Rehearse each on `seat/image/e2e` (QEMU, the test root) before doing it on a clo
   days after its last good registration the attestation lapses: `attested_seat()` no longer returns the seat, so
   whoever chooses a seat passes it by, and the program refuses a `Commit` of its endorsement
   (`ATTESTATION_LAPSED`). A commitment taken before the lapse is still released and paid. From an hour plus the
-  largest commit window (888 slots and the finalized lag, about 552 s) before the lapse, the seat admits no session, and it
+  largest commit window (1,587 slots and the finalized lag, about 971 s) before the lapse, the seat admits no session, and it
   admits again once a registration lands: collateral posted, renewal retried every 20 s. The answers committed
   before the lapse stay attested.
 - **A renewal says what the platform is now.** The program takes a renewal only from the TD the record names, and
